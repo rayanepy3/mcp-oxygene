@@ -102,7 +102,7 @@ def make_config(**overrides) -> OxygenConfig:
     values = dict(
         service_url="https://oxygene.test/ws.asmx",
         wsdl_url="https://oxygene.test/ws.asmx?WSDL",
-        folder="ARIS",
+        folder="DEMO",
         username="claude",
         password="secret",
         write_enabled=True,
