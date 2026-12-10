@@ -98,3 +98,27 @@ def test_split_description_keeps_everything(text):
     chunks = [primary, *comments]
     assert all(len(c.split("\n")) <= 2 and all(len(p) <= 48 for p in c.split("\n")) for c in chunks)
     assert "".join(text.split()) == "".join("".join(chunks).split())
+
+
+def test_search_quote_lines_links_to_quote(monkeypatch):
+    from tests import fake_oxygen
+
+    monkeypatch.setattr(fake_oxygen, "QUOTES", fake_oxygen.QUOTES)
+    fake = FakeOxygen()
+    original = fake.handler
+
+    def handler(request):
+        body = request.content.decode()
+        if "<table>GCPLDEV</table>" in body and fake.logged_in:
+            from tests.fake_oxygen import _result, _xml_row
+            row = {"IDENT": "L1", "GCPARTIC_CODE": "AP-WIFI6", "DESIG": "Borne Wi-Fi", "QTE": "2", "PUHT": "189,90",
+                   "HT": "379,80", "PIECE_LIEE": "D1", "DATE_CREATION": "2026-11-02T00:00:00"}
+            fake.calls.append("GetTable")
+            return httpx.Response(200, text=_result("GetTable", "<NewDataSet>" + _xml_row("GCPLDEV", row) + "</NewDataSet>"))
+        return original(request)
+
+    fake.handler = handler
+    server = _server(fake)
+    lines = call(server, "search_quote_lines", keywords="wifi")
+    line = lines if isinstance(lines, dict) else lines[0]
+    assert line["devis"]["numero"] == "DE26000400" and line["prix_unitaire_ht"] == 189.9
