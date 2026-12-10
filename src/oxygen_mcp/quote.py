@@ -149,6 +149,17 @@ class DraftLine:
     description: str | None = None  # texte détaillé (sans la désignation article)
     comments_after: list[str] = field(default_factory=list)
     supplier_reference: str | None = None
+    designation: str | None = None  # remplace la désignation catalogue (articles génériques)
+    comments_before: list[str] = field(default_factory=list)  # titres de section, etc.
+
+
+def _add_comments(preview: "QuotePreview", comments: list[str]) -> None:
+    for comment in comments:
+        if not comment or not comment.strip():
+            continue
+        first, rest = split_description(comment)
+        for chunk in [first, *rest]:
+            preview.lines.append(QuoteLine(kind="TEXT", description=chunk))
 
 
 def build_preview(
@@ -185,7 +196,7 @@ def build_preview(
         article = draft.article
         ident = (article.get("IDENT") or "").strip()
         code = (article.get("CODE") or "").strip()
-        designation = (article.get("DESIG") or "").strip()
+        designation = (draft.designation or "").strip() or (article.get("DESIG") or "").strip()
         vat_ident = (article.get("GCPTVA_IDENT") or "").strip()
         unit_price = draft.unit_price if draft.unit_price is not None else parse_number(article.get("PUHT"))
 
@@ -214,6 +225,7 @@ def build_preview(
                 f"le surplus est mis en {len(overflow)} ligne(s) commentaire sous l'article."
             )
 
+        _add_comments(preview, draft.comments_before)
         amount = round_money(draft.quantity * unit_price)
         tax = round_money(amount * draft.vat_rate / 100)
         preview.lines.append(QuoteLine(
@@ -231,12 +243,7 @@ def build_preview(
         ))
         for comment in overflow:
             preview.lines.append(QuoteLine(kind="TEXT", description=comment))
-        for comment in draft.comments_after:
-            if not comment or not comment.strip():
-                continue
-            first, rest = split_description(comment)
-            for chunk in [first, *rest]:
-                preview.lines.append(QuoteLine(kind="TEXT", description=chunk))
+        _add_comments(preview, draft.comments_after)
 
     return preview
 

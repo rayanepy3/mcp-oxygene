@@ -118,6 +118,15 @@ class QuoteLineInput(BaseModel):
         default_factory=list, description="Lignes commentaire à ajouter juste après cet article."
     )
     supplier_reference: str | None = Field(default=None, description="Référence fournisseur (optionnelle).")
+    designation: str | None = Field(
+        default=None,
+        description="Désignation à afficher à la place de celle du catalogue (utile pour les articles génériques "
+        "comme ZDIVERSAUTRES ou PRESTAPRO). Vide = désignation de l'article dans Oxygène.",
+    )
+    comments_before: list[str] = Field(
+        default_factory=list,
+        description="Lignes commentaire à placer juste avant cet article (ex. titre de section « 1 - MATÉRIEL », « OPTION 1 »).",
+    )
 
 
 @dataclass
@@ -301,7 +310,7 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 if vat_ident not in vat_rates:
                     vat_rates[vat_ident] = client.get_vat_rate(vat_ident)
                 description = (line.description or "").strip() or None
-                if description is None:
+                if description is None and not (line.designation or "").strip():
                     try:
                         description = client.get_article_long_text(article.get("IDENT"), article.get("CODE"))
                     except Exception:
@@ -314,6 +323,8 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                     description=description,
                     comments_after=list(line.comments_after),
                     supplier_reference=line.supplier_reference,
+                    designation=line.designation,
+                    comments_before=list(line.comments_before),
                 ))
             preview = build_preview(
                 title=title,
