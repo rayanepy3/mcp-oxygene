@@ -122,3 +122,24 @@ def test_search_quote_lines_links_to_quote(monkeypatch):
     lines = call(server, "search_quote_lines", keywords="wifi")
     line = lines if isinstance(lines, dict) else lines[0]
     assert line["devis"]["numero"] == "DE26000400" and line["prix_unitaire_ht"] == 189.9
+
+
+def test_designation_override_and_section_titles():
+    fake = FakeOxygen()
+    server = _server(fake)
+    preview = call(server, "preview_quote", client_code="MAIRIEX", title="Réseau", lines=[
+        {"article_code": "INST-H", "quantity": 1, "unit_price_ht": 1190,
+         "designation": "PARE-FEU NETGATE 4200 MAX - PFSENSE PLUS",
+         "description": "4 ports 2,5 GbE", "comments_before": ["1 - SÉCURITÉ"]},
+        {"article_code": "AP-WIFI6", "quantity": 2, "comments_before": ["OPTION 1 - NON INCLUSE"]},
+    ])
+    lignes = preview["lignes"]
+    assert lignes[0] == {"type": "commentaire", "texte": "1 - SÉCURITÉ"}
+    assert lignes[1]["texte"] == "PARE-FEU NETGATE 4200 MAX - PFSENSE PLUS\n4 ports 2,5 GbE"
+    assert lignes[1]["total_ht"] == 1190
+    assert lignes[2] == {"type": "commentaire", "texte": "OPTION 1 - NON INCLUSE"}
+    assert preview["total_ht"] == 1190 + 2 * 189.9
+    created = call(server, "create_quote", preview_id=preview["preview_id"], confirm=True)
+    xml = fake.set_devis_payloads[0]
+    assert "<DESIG>PARE-FEU NETGATE 4200 MAX - PFSENSE PLUS\n4 ports 2,5 GbE</DESIG>" in xml
+    assert xml.index("1 - SÉCURITÉ") < xml.index("PARE-FEU NETGATE")
