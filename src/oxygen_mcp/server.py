@@ -1,0 +1,374 @@
+"""Serveur MCP Oxygène : clients, articles, devis existants et création de devis."""
+
+from __future__ import annotations
+
+import logging
+import secrets
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from mcp.server.fastmcp import FastMCP
+from pydantic import BaseModel, Field
+
+from oxygen_mcp.client import OxygenClient, OxygenWriteDisabledError
+from oxygen_mcp.config import OxygenConfig
+from oxygen_mcp.quote import (
+    DraftLine,
+    QuotePreview,
+    build_preview,
+    build_quote_xml,
+    parse_piece,
+    parse_set_devis_response,
+    resolve_customer,
+)
+from oxygen_mcp.soap import OxygenError, Row, parse_number
+from oxygen_mcp.text import normalize_search
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+PREVIEW_TTL_SECONDS = 60 * 60
+
+INSTRUCTIONS = """\
+Connecteur vers l'ERP Oxygène (éditeur Memsoft) utilisé par ARIS Informatique (clients, articles, devis).
+
+Pour préparer un devis à partir d'un besoin client :
+1. search_clients pour trouver le client (code client Oxygène).
+2. list_quotes / search_quote_lines / get_quote pour s'inspirer des devis existants comparables
+   (articles utilisés, quantités, prix pratiqués, textes).
+3. search_articles / get_article pour choisir les articles du catalogue et vérifier leurs prix.
+4. preview_quote pour calculer le devis : rien n'est écrit dans Oxygène à cette étape.
+5. Montrer l'aperçu complet à l'utilisateur (client, objet, chaque ligne, totaux, avertissements)
+   et attendre sa validation explicite.
+6. Seulement après cette validation : create_quote(preview_id, confirm=True).
+Ne jamais appeler create_quote sans accord explicite de l'utilisateur sur l'aperçu exact.
+Ne jamais inventer un code article : utiliser uniquement des codes trouvés dans Oxygène.
+"""
+
+
+def _day(value: str | None) -> str | None:
+    value = (value or "").strip()
+    return value[:10] if value else None
+
+
+def _num(value: str | None) -> float | None:
+    return parse_number(value)
+
+
+def _client_summary(row: Row) -> dict:
+    return {
+        "code": row.get("CODE"),
+        "nom": row.get("DESIG"),
+        "ville": row.get("VILLE") or None,
+        "siret": row.get("SIRET") or None,
+        "ident": row.get("IDENT"),
+    }
+
+
+def _article_summary(row: Row) -> dict:
+    return {
+        "code": row.get("CODE"),
+        "designation": row.get("DESIG"),
+        "prix_ht": _num(row.get("PUHT")),
+        "unite": row.get("UNITE") or row.get("GCPUNITE_CODE") or None,
+        "famille": row.get("GCPFAM_CODE") or row.get("FAMILLE") or None,
+        "en_sommeil": (row.get("SOMMEIL") or "").strip() in {"1", "O", "True", "true"} or None,
+    }
+
+
+def _quote_summary(row: Row) -> dict:
+    return {
+        "numero": row.get("NUMERO_DOC"),
+        "date": _day(row.get("DATE_CREATION")),
+        "client_code": row.get("GCPCLI_CODE"),
+        "client": row.get("GCPCLI_DESIG"),
+        "objet": row.get("DESIG"),
+        "total_ht": _num(row.get("HT") or row.get("MTNT_HT")),
+        "total_ttc": _num(row.get("TTC") or row.get("MTNT_TTC")),
+        "valide": row.get("VALIDEE") or None,
+        "avancement": row.get("AVANCEMENT") or None,
+        "ident": row.get("IDENT"),
+    }
+
+
+def _line_summary(row: Row) -> dict:
+    code = (row.get("GCPARTIC_CODE") or "").strip()
+    return {
+        "type": "article" if code else "commentaire",
+        "code_article": code or None,
+        "texte": row.get("DESIG"),
+        "quantite": _num(row.get("QTE")) if code else None,
+        "prix_unitaire_ht": _num(row.get("PUHT")) if code else None,
+        "total_ht": _num(row.get("HT")) if code else None,
+    }
+
+
+class QuoteLineInput(BaseModel):
+    article_code: str = Field(description="Code article Oxygène exact (trouvé avec search_articles).")
+    quantity: float = Field(gt=0, description="Quantité.")
+    unit_price_ht: float | None = Field(
+        default=None, ge=0, description="Prix unitaire HT. Laisser vide pour le prix catalogue Oxygène."
+    )
+    description: str | None = Field(
+        default=None,
+        description="Texte détaillé de la ligne (sans répéter la désignation). Vide = texte long de l'article dans Oxygène.",
+    )
+    comments_after: list[str] = Field(
+        default_factory=list, description="Lignes commentaire à ajouter juste après cet article."
+    )
+    supplier_reference: str | None = Field(default=None, description="Référence fournisseur (optionnelle).")
+
+
+@dataclass
+class StoredPreview:
+    expires_at: float
+    preview: QuotePreview
+    xml: str
+
+
+def create_server(config: OxygenConfig | None = None, client: OxygenClient | None = None) -> FastMCP:
+    config = config or OxygenConfig.from_env()
+    client = client or OxygenClient(config)
+    previews: dict[str, StoredPreview] = {}
+    mcp = FastMCP("oxygen", instructions=INSTRUCTIONS)
+
+    def run(action) -> Any:
+        try:
+            with client.session():
+                return action()
+        except (OxygenError, OxygenWriteDisabledError, ValueError) as exc:
+            return {"erreur": str(exc)}
+
+    @mcp.tool()
+    def oxygen_test_connection() -> dict:
+        """Vérifie que le connecteur arrive à se connecter au webservice Oxygène."""
+        return run(client.test_connection)
+
+    @mcp.tool()
+    def search_clients(query: str, limit: int = 20) -> Any:
+        """Cherche des clients Oxygène par nom, code, SIRET ou ville (insensible à la casse et aux accents)."""
+        return run(lambda: [_client_summary(r) for r in client.search_customers(query, limit)])
+
+    @mcp.tool()
+    def get_client(code: str) -> Any:
+        """Fiche d'un client Oxygène (par code client) et ses derniers devis."""
+        def action():
+            row = client.find_one("GCPCLI", "CODE", code)
+            if not row:
+                return {"erreur": f"Aucun client Oxygène avec le code {code}."}
+            quotes = sorted(client.quote_headers(code), key=lambda r: r.get("DATE_CREATION", ""), reverse=True)
+            fields = ("CODE", "DESIG", "ADRESSE", "ADRESSE2", "CP", "VILLE", "TEL", "EMAIL", "SIRET",
+                      "GCPADRF_IDENT", "GCPREGM_IDENT", "MONNAIE_IDENT", "IDENT")
+            return {
+                "client": {k: row.get(k) for k in fields if row.get(k)},
+                "derniers_devis": [_quote_summary(q) for q in quotes[:10]],
+            }
+        return run(action)
+
+    @mcp.tool()
+    def search_articles(query: str, limit: int = 30) -> Any:
+        """Cherche des articles du catalogue Oxygène par code ou désignation (plusieurs mots possibles)."""
+        return run(lambda: [_article_summary(r) for r in client.search_articles(query, limit)])
+
+    @mcp.tool()
+    def get_article(code: str, include_long_text: bool = True) -> Any:
+        """Détail d'un article Oxygène (prix, TVA, texte descriptif long)."""
+        def action():
+            row = client.find_one("GCPARTIC", "CODE", code)
+            if not row:
+                return {"erreur": f"Aucun article Oxygène avec le code {code}."}
+            result = _article_summary(row)
+            vat_ident = (row.get("GCPTVA_IDENT") or "").strip()
+            if vat_ident:
+                try:
+                    result["tva_pct"] = client.get_vat_rate(vat_ident)
+                except Exception:
+                    result["tva_pct"] = None
+            if include_long_text:
+                result["texte_long"] = client.get_article_long_text(row.get("IDENT"), row.get("CODE"))
+            return result
+        return run(action)
+
+    @mcp.tool()
+    def list_quotes(
+        client_code: str | None = None,
+        search: str | None = None,
+        since: str | None = None,
+        limit: int = 20,
+    ) -> Any:
+        """Liste les devis Oxygène, du plus récent au plus ancien.
+
+        client_code : code client Oxygène. search : mots à chercher dans l'objet du devis ou le nom du client.
+        since : date minimale AAAA-MM-JJ.
+        """
+        def action():
+            rows = client.quote_headers(client_code)
+            if since:
+                rows = [r for r in rows if (_day(r.get("DATE_CREATION")) or "") >= since]
+            if search:
+                tokens = normalize_search(search).split()
+                rows = [
+                    r for r in rows
+                    if all(t in normalize_search(f"{r.get('DESIG', '')} {r.get('GCPCLI_DESIG', '')} {r.get('NUMERO_DOC', '')}") for t in tokens)
+                ]
+            rows = sorted(rows, key=lambda r: r.get("DATE_CREATION", ""), reverse=True)
+            return [_quote_summary(r) for r in rows[: max(1, min(200, limit))]]
+        return run(action)
+
+    @mcp.tool()
+    def get_quote(numero: str | None = None, ident: str | None = None) -> Any:
+        """Contenu complet d'un devis Oxygène (entête + lignes), par numéro de devis ou IDENT."""
+        def action():
+            target = (ident or "").strip()
+            if not target:
+                if not numero:
+                    return {"erreur": "Indique le numéro du devis (ou son IDENT)."}
+                row = client.find_one("GCPEDEV", "NUMERO_DOC", numero)
+                if not row:
+                    return {"erreur": f"Aucun devis Oxygène avec le numéro {numero}."}
+                target = row.get("IDENT", "")
+            header, lines = parse_piece(client.get_piece(target))
+            return {"devis": _quote_summary(header), "lignes": [_line_summary(l) for l in lines]}
+        return run(action)
+
+    @mcp.tool()
+    def search_quote_lines(keywords: str, limit: int = 30) -> Any:
+        """Cherche des lignes de devis existants contenant ces mots (désignation ou code article).
+
+        Utile pour retrouver comment un produit ou une prestation a déjà été chiffré.
+        """
+        def action():
+            tokens = [t for t in keywords.split() if t]
+            if not tokens:
+                return []
+            clauses = " AND ".join(
+                f"(DESIG LIKE '%{t.replace(chr(39), chr(39) * 2)}%' OR GCPARTIC_CODE LIKE '%{t.replace(chr(39), chr(39) * 2)}%')"
+                for t in tokens
+            )
+            rows = client.get_table("GCPLDEV", clauses)
+            results = []
+            for row in rows[: max(1, min(200, limit))]:
+                item = _line_summary(row)
+                links = {k: v for k, v in row.items() if v and ("EDEV" in k.upper() or k.upper().startswith("PIECE"))}
+                item["devis"] = links or None
+                item["date"] = _day(row.get("DATE_CREATION"))
+                results.append(item)
+            return results
+        return run(action)
+
+    @mcp.tool()
+    def preview_quote(client_code: str, title: str, lines: list[QuoteLineInput]) -> Any:
+        """Calcule un devis Oxygène SANS rien écrire : articles, textes, prix, TVA et totaux.
+
+        Retourne un preview_id à passer à create_quote une fois que l'utilisateur a validé l'aperçu.
+        title : objet du devis (ex. « Installation Wi-Fi - Mairie de X »).
+        """
+        def action():
+            customer_row = client.find_one("GCPCLI", "CODE", client_code)
+            if not customer_row:
+                return {"erreur": f"Aucun client Oxygène avec le code {client_code}."}
+            customer = resolve_customer(customer_row)
+            folder = client.get_folder_parameters()
+            vat_rates: dict[str, float] = {}
+            drafts: list[DraftLine] = []
+            for line in lines:
+                article = client.find_one("GCPARTIC", "CODE", line.article_code)
+                if not article:
+                    raise ValueError(f"Article Oxygène introuvable pour le code {line.article_code}.")
+                vat_ident = (article.get("GCPTVA_IDENT") or "").strip()
+                if not vat_ident:
+                    raise ValueError(f"L'article {line.article_code} n'a pas de TVA (GCPTVA_IDENT) dans Oxygène.")
+                if vat_ident not in vat_rates:
+                    vat_rates[vat_ident] = client.get_vat_rate(vat_ident)
+                description = (line.description or "").strip() or None
+                if description is None:
+                    try:
+                        description = client.get_article_long_text(article.get("IDENT"), article.get("CODE"))
+                    except Exception:
+                        description = None
+                drafts.append(DraftLine(
+                    article=article,
+                    quantity=line.quantity,
+                    vat_rate=vat_rates[vat_ident],
+                    unit_price=line.unit_price_ht,
+                    description=description,
+                    comments_after=list(line.comments_after),
+                    supplier_reference=line.supplier_reference,
+                ))
+            preview = build_preview(
+                title=title,
+                customer=customer,
+                lines=drafts,
+                folder_parameters=folder,
+                fallback_validity_days=config.quote_validity_days,
+                default_depot_ident=config.default_depot_ident,
+            )
+            xml = build_quote_xml(preview)
+            now = time.time()
+            for key in [k for k, v in previews.items() if v.expires_at < now]:
+                previews.pop(key, None)
+            preview_id = secrets.token_hex(6)
+            previews[preview_id] = StoredPreview(now + PREVIEW_TTL_SECONDS, preview, xml)
+            result = preview.summary()
+            result["preview_id"] = preview_id
+            result["creation_autorisee"] = config.write_enabled
+            result["a_faire"] = (
+                "Montrer cet aperçu à l'utilisateur et attendre sa validation explicite avant create_quote."
+            )
+            return result
+        return run(action)
+
+    @mcp.tool()
+    def create_quote(preview_id: str, confirm: bool = False) -> Any:
+        """Crée réellement dans Oxygène le devis d'un aperçu (preview_quote) validé par l'utilisateur.
+
+        confirm doit valoir True, et seulement après accord explicite de l'utilisateur sur l'aperçu.
+        """
+        stored = previews.get(preview_id)
+        if not stored or stored.expires_at < time.time():
+            return {"erreur": "Aperçu introuvable ou expiré : relance preview_quote."}
+        if not confirm:
+            return {"erreur": "Création non confirmée. Passe confirm=True après validation de l'aperçu par l'utilisateur."}
+
+        if not config.write_enabled:
+            return {"erreur": (
+                "La création de devis dans Oxygène est désactivée. Mets OXYGEN_MCP_WRITE_ENABLED=true "
+                "dans le fichier .env du connecteur pour l'autoriser."
+            )}
+
+        def action():
+            # Un aperçu ne sert qu'une fois : même en cas d'erreur réseau ambiguë, on ne risque pas un doublon.
+            previews.pop(preview_id, None)
+            response = client.set_devis(stored.xml)
+            created = parse_set_devis_response(response)
+            result: dict[str, Any] = {
+                "cree": True,
+                "numero": created.number,
+                "ident": created.ident,
+                "client": stored.preview.customer.designation,
+                "objet": stored.preview.title,
+            }
+            try:
+                header, lines = parse_piece(client.get_piece(created.ident))
+                result["controle_oxygene"] = {
+                    "total_ht": _num(header.get("HT")),
+                    "total_tva": _num(header.get("TVA")),
+                    "total_ttc": _num(header.get("TTC")),
+                    "nombre_de_lignes": len(lines),
+                }
+            except Exception as exc:
+                result["controle_oxygene"] = f"Relecture impossible ({exc}). Le devis est créé : ne pas le recréer."
+            return result
+        return run(action)
+
+    return mcp
+
+
+def main() -> None:
+    server = create_server()
+    server.run()
+
+
+if __name__ == "__main__":
+    main()
