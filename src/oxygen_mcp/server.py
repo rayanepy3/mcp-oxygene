@@ -247,12 +247,31 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 for t in tokens
             )
             rows = client.get_table("GCPLDEV", clauses)
+            # Le champ qui relie une ligne à son devis varie selon les dossiers : on rattache la ligne
+            # au devis dont l'IDENT apparaît dans l'un de ses champs (hors IDENT propre de la ligne).
+            quotes_by_ident: dict[str, Row] = {}
+            try:
+                for header in client.quote_headers():
+                    ident = (header.get("IDENT") or "").strip()
+                    if ident:
+                        quotes_by_ident[ident] = header
+            except Exception:
+                pass
+            ignored = {"IDENT", "GCPARTIC_IDENT", "GCPTVA_IDENT", "GCPDEPOT_IDENT"}
+            rows = sorted(rows, key=lambda r: r.get("DATE_CREATION", ""), reverse=True)
             results = []
             for row in rows[: max(1, min(200, limit))]:
                 item = _line_summary(row)
-                links = {k: v for k, v in row.items() if v and ("EDEV" in k.upper() or k.upper().startswith("PIECE"))}
-                item["devis"] = links or None
                 item["date"] = _day(row.get("DATE_CREATION"))
+                header = next(
+                    (quotes_by_ident[v.strip()] for k, v in row.items()
+                     if k.upper() not in ignored and v and v.strip() in quotes_by_ident),
+                    None,
+                )
+                item["devis"] = (
+                    {"numero": header.get("NUMERO_DOC"), "client": header.get("GCPCLI_DESIG"), "objet": header.get("DESIG")}
+                    if header else None
+                )
                 results.append(item)
             return results
         return run(action)
