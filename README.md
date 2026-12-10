@@ -1,24 +1,32 @@
 # MCP Oxygène — connecteur Claude pour l'ERP Oxygène (Memsoft)
 
 Serveur MCP qui relie Claude (Claude Desktop) à l'**ERP Oxygène de Memsoft**, via le webservice SOAP
-d'Oxygène. Développé pour ARIS Informatique : la logique des devis est un portage direct de celle du
-CRM ARIS (le XML envoyé à Oxygène est identique à celui du CRM).
+d'Oxygène. Une fois installé, on peut demander à Claude, en langage courant, de chercher dans Oxygène et
+de préparer des devis complets à partir d'un besoin client.
 
 ## Ce que Claude peut faire
 
-| Outil | Rôle | Écrit dans Oxygène ? |
-|---|---|---|
-| `oxygen_test_connection` | Vérifie la connexion au webservice | non |
-| `search_clients` / `get_client` | Trouver un client, voir sa fiche et ses derniers devis | non |
-| `search_articles` / `get_article` | Chercher dans le catalogue : prix, TVA, texte descriptif | non |
-| `list_quotes` / `get_quote` | Lister les devis et lire leur contenu | non |
-| `search_quote_lines` | Retrouver comment un produit a déjà été chiffré | non |
-| `preview_quote` | Calculer un devis complet (aperçu) | **non** |
-| `create_quote` | Créer dans Oxygène le devis validé | **oui**, seulement si autorisé |
+| Outil | Ce que Claude peut faire |
+|---|---|
+| `oxygen_test_connection` | Vérifier que la connexion au webservice Oxygène fonctionne |
+| `search_clients` | Chercher un client par nom, code client, SIRET ou ville (accents et majuscules ignorés, plusieurs mots possibles) |
+| `get_client` | Afficher la fiche d'un client (coordonnées, adresse, SIRET, mode de règlement) et ses 10 derniers devis |
+| `search_articles` | Chercher des articles dans le catalogue par code ou désignation, avec leur prix HT |
+| `get_article` | Afficher le détail d'un article : prix HT, taux de TVA, texte descriptif long |
+| `list_quotes` | Lister les devis, du plus récent au plus ancien, filtrés par client, par mots-clés ou par date |
+| `get_quote` | Ouvrir un devis par son numéro : entête, chaque ligne (article, texte, quantité, prix) et totaux |
+| `search_quote_lines` | Retrouver dans les devis passés comment un produit ou une prestation a déjà été chiffré |
+| `preview_quote` | Préparer un devis complet pour un client : articles, quantités, prix, textes, TVA, totaux HT / TTC et date de validité. C'est un aperçu à valider : rien n'est encore enregistré dans Oxygène |
+| `create_quote` | Enregistrer dans Oxygène le devis d'un aperçu validé, et renvoyer son numéro |
+
+Exemple de demande : « La mairie de X veut 4 bornes Wi-Fi et l'installation : prépare-moi un devis en
+t'inspirant de nos devis Wi-Fi précédents. » Claude cherche le client, regarde les devis similaires, choisit
+les articles du catalogue, présente l'aperçu, puis crée le devis dans Oxygène après validation.
 
 ### Sécurités
-- `create_quote` est bloqué tant que `OXYGEN_MCP_WRITE_ENABLED=true` n'est pas dans le `.env`.
-- Il exige un aperçu préalable (`preview_quote`) puis `confirm=True` ; un aperçu ne sert qu'une fois (pas de doublon).
+- `create_quote` est le **seul** outil qui modifie Oxygène. Il est désactivé tant que
+  `OXYGEN_MCP_WRITE_ENABLED=true` n'est pas dans le `.env`.
+- Il exige un aperçu préalable (`preview_quote`) validé par l'utilisateur ; un aperçu ne sert qu'une fois (pas de doublon).
 - Les textes trop longs pour une ligne Oxygène (2 lignes de 48 caractères) sont répartis en lignes commentaire, sans rien perdre.
 - La session Oxygène est fermée après chaque demande : aucune licence n'est occupée en permanence.
 - Le fichier `.env` (identifiants) n'est jamais versionné (`.gitignore`).
@@ -44,16 +52,15 @@ uv sync
 
 ### 3. Créer le fichier `.env`
 Copier `.env.example` en `.env`, puis remplir les valeurs `OXYGEN_*` (adresse du webservice Oxygène,
-dossier, compte). Demander ces valeurs à l'administrateur d'Oxygène ; si le CRM interne est déjà connecté à
-Oxygène, ses réglages `OXYGEN_*` portent les mêmes noms et peuvent être recopiés tels quels.
+dossier, compte). Ces valeurs sont à demander à l'administrateur d'Oxygène.
 
 ```powershell
 Copy-Item .env.example .env
 notepad .env
 ```
 
-> De préférence, utiliser un **compte Oxygène dédié** à Claude plutôt que celui du CRM, pour que les
-> connexions de Claude ne déconnectent pas le CRM.
+> De préférence, utiliser un **compte Oxygène dédié** à Claude, pour que ses connexions ne déconnectent
+> pas un autre logiciel ou utilisateur qui se sert du même compte.
 
 Si le serveur Oxygène utilise un certificat d'une autorité interne et que la connexion échoue avec
 `CERTIFICATE_VERIFY_FAILED`, placer le certificat racine de cette autorité dans le dossier et ajouter :
