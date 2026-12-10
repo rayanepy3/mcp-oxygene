@@ -1,7 +1,7 @@
 """Construction d'un devis Oxygène (aperçu + XML SetDevis).
 
-Portage Python de oxygen.quote.ts et oxygen-quote-creation.service.ts du CRM ARIS :
-même structure XML GCPEDEV / GCPLDEV, mêmes champs obligatoires, mêmes calculs.
+Structure XML GCPEDEV (entête) / GCPLDEV (lignes) attendue par l'opération SetDevis d'Oxygène,
+champs obligatoires et calculs des montants HT / TVA / TTC.
 """
 
 from __future__ import annotations

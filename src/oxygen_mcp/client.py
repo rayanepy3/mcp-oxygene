@@ -1,7 +1,6 @@
 """Client du webservice SOAP Oxygène.
 
-Portage Python de oxygen.connector.ts (partie utile aux devis) :
-Login / LogoutImmediate, lectures GetTable / GetPieceInfos / GetTauxTVA / GetParametresDossier /
+Opérations utilisées : Login / LogoutImmediate, lectures GetTable / GetPieceInfos / GetTauxTVA / GetParametresDossier /
 GetArticleTexte, et écriture SetDevis.
 
 Gestion de session : par défaut, chaque appel d'outil ouvre une session Oxygène puis la ferme
@@ -52,7 +51,7 @@ class OxygenWriteDisabledError(Exception):
 
 
 def build_ssl_context(config: OxygenConfig) -> ssl.SSLContext:
-    """Certificats de confiance du système (magasin Windows, où est installée l'autorité ARIS),
+    """Certificats de confiance du système (magasin Windows, où sont installées les autorités internes de l'entreprise),
     plus le certificat racine indiqué dans OXYGEN_CA_CERT_PATH s'il y en a un."""
     try:
         import truststore
@@ -94,7 +93,7 @@ class OxygenClient:
             except httpx.HTTPError as exc:
                 hint = ""
                 if "CERTIFICATE_VERIFY_FAILED" in str(exc):
-                    hint = (" Le certificat du serveur n'est pas reconnu : indique le certificat racine ARIS "
+                    hint = (" Le certificat du serveur n'est pas reconnu : indique le certificat racine de l'autorité interne "
                             "dans OXYGEN_CA_CERT_PATH (voir README).")
                 raise OxygenTransportError(f"Impossible de joindre le WSDL Oxygène ({exc}).{hint}") from exc
             if response.status_code >= 400:

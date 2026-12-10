@@ -1,7 +1,6 @@
 """Configuration du connecteur Oxygène, lue depuis les variables d'environnement / le fichier .env.
 
-Les noms des variables OXYGEN_* sont les mêmes que dans le .env du CRM ARIS :
-les lignes peuvent être recopiées telles quelles.
+Voir .env.example pour la liste des variables OXYGEN_*.
 """
 
 from __future__ import annotations

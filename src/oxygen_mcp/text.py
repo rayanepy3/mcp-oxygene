@@ -1,7 +1,7 @@
 """Recherche tolérante (casse, accents, plusieurs mots) et mise en forme des textes Oxygène.
 
-Reprend oxygen-article-search.ts, oxygen-customer-search.ts, oxygen-quote-description.ts
-et la normalisation des textes articles du CRM ARIS.
+Inclut le découpage des textes au format des lignes de devis Oxygène
+et la normalisation des textes descriptifs des articles.
 """
 
 from __future__ import annotations

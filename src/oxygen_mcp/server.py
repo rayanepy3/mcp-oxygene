@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 PREVIEW_TTL_SECONDS = 60 * 60
 
 INSTRUCTIONS = """\
-Connecteur vers l'ERP Oxygène (éditeur Memsoft) utilisé par ARIS Informatique (clients, articles, devis).
+Connecteur vers l'ERP Oxygène de Memsoft (clients, articles, devis).
 
 Pour préparer un devis à partir d'un besoin client :
 1. search_clients pour trouver le client (code client Oxygène).

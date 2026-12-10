@@ -1,7 +1,6 @@
 """Outils SOAP / XML pour le webservice Oxygène.
 
-Portage Python de backend/src/modules/integrations/oxygen/oxygen.soap.ts et
-oxygen.dataset.ts du CRM ARIS (même comportement, mêmes formats).
+Enveloppes SOAP, lecture des résultats, des erreurs et des tables (NewDataSet) renvoyées par Oxygène.
 """
 
 from __future__ import annotations
