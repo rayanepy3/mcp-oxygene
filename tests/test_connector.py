@@ -275,15 +275,7 @@ def test_template_keeps_chapters_and_free_items(monkeypatch):
     assert second["chapter"] == "ABONNEMENT MENSUEL"
 
 
-def test_quote_update_suspended_by_default():
-    server = _server(FakeOxygen())
-    template = call(server, "quote_as_template", numero="DE26000400")
-    preview = call(server, "preview_quote_update", numero="DE26000400", lines=template["lines"])
-    assert "suspendue" in call(server, "apply_quote_update", preview_id=preview["preview_id"], confirm=True)["erreur"]
-
-
-def test_quote_update_keeps_number_backs_up_and_checks(tmp_path, monkeypatch):
-    monkeypatch.setenv("OXYGEN_MCP_EXPERIMENTAL_QUOTE_UPDATE", "true")
+def test_quote_update_keeps_number_backs_up_and_checks(tmp_path):
     fake = FakeOxygen()
     server = _server_with_dirs(fake, tmp_path)
     template = call(server, "quote_as_template", numero="DE26000400")
@@ -298,6 +290,7 @@ def test_quote_update_keeps_number_backs_up_and_checks(tmp_path, monkeypatch):
     done = call(server, "apply_quote_update", preview_id=preview["preview_id"], confirm=True)
     xml = fake.set_devis_payloads[0]
     assert "<IDENT>D1</IDENT>" in xml and "<NUMERO_DOC>DE26000400</NUMERO_DOC>" in xml and "<DESIG>Wi-Fi v2</DESIG>" in xml
+    assert "<GCPLDEV><IDENT></IDENT><NUMERO></NUMERO><GCPARTIC_IDENT>" in xml and "<QTE_TRF>8.00</QTE_TRF>" in xml
     assert done["modifie"] and open(done["sauvegarde_avant"], encoding="utf-8").read().startswith("<")
     # le faux Oxygène relit l'ancien total : l'écart doit être signalé
     assert any("total HT" in a for a in done["controle_oxygene"]["anomalies"])
