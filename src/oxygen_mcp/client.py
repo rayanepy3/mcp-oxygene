@@ -54,7 +54,8 @@ PDF_POLL_SECONDS = 1.5
 READ_ONLY_EXTRA = {"ListeEtats", "SessionActive"}
 
 # Seules écritures que le connecteur sait faire (toujours après aperçu et confirmation de l'utilisateur).
-WRITE_OPERATIONS = {"SetDevis", "SetClient", "SetAdresse", "ValideDocument", "RefuseDevis", "TransformerDocument"}
+WRITE_OPERATIONS = {"SetDevis", "SetDevisTest", "SetClient", "SetAdresse", "ValideDocument", "RefuseDevis",
+                    "TransformerDocument"}
 
 
 def is_read_only_operation(name: str) -> bool:
@@ -402,7 +403,8 @@ class OxygenClient:
 
     # ------------------------------------------------------------------ écriture
 
-    def write(self, operation: str, parameters: dict[str, str | int], invalidate: tuple[str, ...] = ()) -> str:
+    def write(self, operation: str, parameters: dict[str, str | int], invalidate: tuple[str, ...] = (),
+              raise_on_refusal: bool = True) -> str:
         """Écriture dans Oxygène (liste fermée d'opérations). Lève une erreur si Oxygène refuse."""
         if operation not in WRITE_OPERATIONS:
             raise ValueError(f"Écriture {operation} non autorisée par le connecteur.")
@@ -430,7 +432,7 @@ class OxygenClient:
             for table in invalidate:
                 self.invalidate_cache(table)
             refusal = oxygen_refusal(xml)
-            if refusal:
+            if refusal and raise_on_refusal:
                 raise OxygenBusinessError(operation, "REFUS", refusal)
             return xml
 

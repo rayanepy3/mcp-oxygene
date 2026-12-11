@@ -729,6 +729,83 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
         return run(action)
 
     @mcp.tool()
+    def diagnose_quote_update(numero: str, lines: list[QuoteLineInput], variant: str, confirm: bool = False) -> Any:
+        """DIAGNOSTIC : essaie une façon d'envoyer la modification d'un devis et renvoie la réponse brute d'Oxygène.
+
+        Fonctionne UNIQUEMENT sur un devis dont l'objet contient « TEST CLAUDE ». confirm=True après accord.
+        variant :
+          base       même envoi que apply_quote_update (SetDevis, ctrl=0)
+          ctrl1      SetDevis avec ctrl=1
+          settest    SetDevisTest au lieu de SetDevis
+          numeros    chaque ligne reçoit un NUMERO « IDENT_DEVIS|00001… »
+          sans_depot lignes articles sans GCPDEPOT_IDENT
+          idents     les lignes existantes gardent leur IDENT (par position et par type article / texte)
+        """
+        variants = {"base", "ctrl1", "settest", "numeros", "sans_depot", "idents"}
+        if variant not in variants:
+            return {"erreur": f"variant doit être l'une de : {', '.join(sorted(variants))}."}
+        if not confirm:
+            return {"erreur": "Passe confirm=True après accord de l'utilisateur."}
+
+        def action():
+            row = find_quote(numero)
+            if "TEST CLAUDE" not in (row.get("DESIG") or "").upper():
+                return {"erreur": "Diagnostic réservé aux devis dont l'objet contient « TEST CLAUDE »."}
+            original = client.get_piece(row["IDENT"])
+            header, old_lines = parse_piece(original)
+            preview = build_preview(
+                title=header.get("DESIG", ""),
+                customer=resolve_customer(client.find_one("GCPCLI", "CODE", header.get("GCPCLI_CODE", "")) or {}),
+                lines=make_drafts(lines),
+                folder_parameters=client.get_folder_parameters(),
+                fallback_validity_days=config.quote_validity_days,
+                default_depot_ident=config.default_depot_ident,
+            )
+            preview.quote_date = _day(header.get("DATE_CREATION")) or preview.quote_date
+            preview.valid_until = _day(header.get("DATE_FIN_VALIDITE")) or preview.valid_until
+            xml = build_quote_xml(preview, header)
+            blocks = re.findall(r"<GCPLDEV>[\s\S]*?</GCPLDEV>", xml)
+            if variant == "numeros":
+                for i, block in enumerate(blocks, start=1):
+                    xml = xml.replace(block, block.replace("<NUMERO></NUMERO>", "").replace(
+                        "<GCPLDEV>", f"<GCPLDEV><NUMERO>{header['IDENT']}|{i:05d}</NUMERO>", 1), 1)
+            elif variant == "sans_depot":
+                xml = re.sub(r"<GCPDEPOT_IDENT>[^<]*</GCPDEPOT_IDENT>", "", xml)
+            elif variant == "idents":
+                old_articles = [l for l in old_lines if (l.get("GCPARTIC_CODE") or "").strip()]
+                old_texts = [l for l in old_lines if not (l.get("GCPARTIC_CODE") or "").strip()]
+                for block in blocks:
+                    pool = old_articles if "<GCPARTIC_CODE>" in block else old_texts
+                    if not pool:
+                        continue
+                    old = pool.pop(0)
+                    new_block = re.sub(r"<IDENT></IDENT>", "", block)
+                    new_block = new_block.replace("<GCPLDEV>", f"<GCPLDEV><IDENT>{old['IDENT']}</IDENT>", 1)
+                    xml = xml.replace(block, new_block, 1)
+            saved = backup("devis-diagnostic", f"{numero}-{variant}", original)
+            operation = "SetDevisTest" if variant == "settest" else "SetDevis"
+            response = client.write(operation, {"value": xml, "ctrl": 1 if variant == "ctrl1" else 0},
+                                    invalidate=("GCPEDEV",), raise_on_refusal=False)
+            after, new_lines = parse_piece(client.get_piece(row["IDENT"]))
+            return {
+                "variant": variant,
+                "operation": operation,
+                "sauvegarde_avant": saved,
+                "reponse_oxygene": response[:4000],
+                "apres": {
+                    "total_ht": _num(after.get("HT")),
+                    "lignes": [
+                        {"ident": l.get("IDENT"), "style": l.get("STYLE"), "code": l.get("GCPARTIC_CODE") or None,
+                         "texte": l.get("DESIG"), "qte": _num(l.get("QTE")), "ht": _num(l.get("HT"))}
+                        for l in new_lines
+                    ],
+                },
+                "attendu": {"total_ht": preview.amount_excl_tax,
+                            "lignes_articles": sum(1 for l in preview.lines if l.kind == "ARTICLE")},
+            }
+        return run(action)
+
+    @mcp.tool()
     def prepare_quote_refusal(numero: str, motif_code: str) -> Any:
         """Prépare le passage d'un devis en « refusé » avec un motif Oxygène (rien n'est écrit).
 
