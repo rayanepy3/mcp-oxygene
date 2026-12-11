@@ -15,6 +15,7 @@ WSDL = f"""<?xml version="1.0"?>
 <wsdl:types><s:schema>
 <s:element name="GetArticleTexte"><s:complexType><s:sequence><s:element name="IDENT" type="s:string"/></s:sequence></s:complexType></s:element>
 <s:element name="GetClient"><s:complexType><s:sequence><s:element name="IDENT" type="s:string"/></s:sequence></s:complexType></s:element>
+<s:element name="GetAdresse"><s:complexType><s:sequence><s:element name="IDENT" type="s:string"/></s:sequence></s:complexType></s:element>
 <s:element name="SetTable"><s:complexType><s:sequence><s:element name="data" type="s:string"/></s:sequence></s:complexType></s:element>
 <s:element name="ListeEtats"><s:complexType><s:sequence><s:element name="table" type="s:string"/><s:element name="mode" type="s:string"/></s:sequence></s:complexType></s:element>
 </s:schema></wsdl:types>
@@ -23,7 +24,7 @@ WSDL = f"""<?xml version="1.0"?>
 <wsdl:operation name="Login"/><wsdl:operation name="LogoutImmediate"/><wsdl:operation name="GetTable"/>
 <wsdl:operation name="GetPieceInfos"/><wsdl:operation name="GetTauxTVA"/><wsdl:operation name="GetParametresDossier"/>
 <wsdl:operation name="GetArticleTexte"/><wsdl:operation name="SetDevis"/>
-<wsdl:operation name="GetClient"/><wsdl:operation name="SetTable"/><wsdl:operation name="ListeEtats"/>
+<wsdl:operation name="GetClient"/><wsdl:operation name="GetAdresse"/><wsdl:operation name="SetTable"/><wsdl:operation name="ListeEtats"/>
 <wsdl:operation name="ImprimerPdfBegin"/><wsdl:operation name="ImprimerPdfEnd"/>
 <wsdl:operation name="SetClient"/><wsdl:operation name="SetAdresse"/><wsdl:operation name="RefuseDevis"/>
 <wsdl:operation name="ValideDocument"/><wsdl:operation name="TransformerDocument"/>

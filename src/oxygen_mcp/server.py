@@ -618,12 +618,18 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
             return row
 
     def live_client(ident: str) -> Row:
-        data = client.read_operation("GetClient", {"IDENT": ident})
+        try:
+            data = client.read_operation("GetClient", {"IDENT": ident})
+        except Exception:
+            return {}
         rows = data.get("WEBS_CLI") if isinstance(data, dict) else None
         return rows[0] if rows and isinstance(rows[0], dict) else {}
 
     def live_address(ident: str) -> Row:
-        data = client.read_operation("GetAdresse", {"IDENT": ident})
+        try:
+            data = client.read_operation("GetAdresse", {"IDENT": ident})
+        except Exception:
+            return {}
         rows = data.get("WEBS_ADR") if isinstance(data, dict) else None
         return rows[0] if rows and isinstance(rows[0], dict) else {}
 
@@ -1008,7 +1014,8 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 if adr_changes and address:
                     client.write("SetAdresse", {"value": record_xml("GCPADR", {**address, **adr_changes})})
                 after = live_client(row["IDENT"]) or client.find_one("GCPCLI", "CODE", code) or {}
-                after_adr = live_address(row.get("GCPADRF_IDENT", "")) if adr_changes else None
+                after_adr = (live_address(row.get("GCPADRF_IDENT", ""))
+                             or client.find_one("GCPADR", "IDENT", row.get("GCPADRF_IDENT", ""))) if adr_changes else None
                 not_applied = [k for k, v in cli_changes.items() if after.get(k, "") != v]
                 not_applied += [k for k, v in adr_changes.items() if after_adr is not None and after_adr.get(k, "") != v]
                 result = {"modifie": True, "client": code, "sauvegarde_avant": saved}
