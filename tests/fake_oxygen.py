@@ -145,8 +145,11 @@ class FakeOxygen:
                 quote["VALIDEE"] = "1"
             else:
                 dest = self.tables[param("tabledest")]
-                dest.append({"IDENT": f"T{len(dest) + 1}", "NUMERO_DOC": "FA26000999", "GCPCLI_CODE": quote["GCPCLI_CODE"], "HT": quote["HT"]})
+                new_ident = f"T{len(dest) + 1}"
+                dest.append({"IDENT": new_ident, "NUMERO_DOC": "FA26000999", "GCPCLI_IDENT": "C1", "HT": quote["HT"]})
                 self.transform_date = param("date")
+                return httpx.Response(200, text=_result(op, "<NewDataSet><GCPEDEV><RESULTAT><LIB>OK</LIB>"
+                                                            f"<IDENT>{new_ident}</IDENT><MSG>transformation ok</MSG></RESULTAT></GCPEDEV></NewDataSet>"))
             return httpx.Response(200, text=_result(op, "<Result>OK</Result>"))
         if op == "GetClient":
             return httpx.Response(200, text=_result(op, '<NewDataSet><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>'

@@ -890,8 +890,14 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                     "tablesrc": "GCPEDEV", "tabledest": dest, "IDENT": row["IDENT"],
                     "date": to_oxygen_datetime(day), "ctrlstock": 0,
                 }, invalidate=("GCPEDEV",))
-                created = [r for r in client.get_table(dest, f"GCPCLI_CODE={filter_literal(row.get('GCPCLI_CODE', ''))}")
-                           if r.get("IDENT") not in before]
+                # Oxygène renvoie <RESULTAT><LIB>OK</LIB><IDENT>…</IDENT> : on relit la pièce créée par cet IDENT.
+                created = []
+                for new_ident in find_values(xml_to_records(response), "IDENT"):
+                    if new_ident != row["IDENT"]:
+                        created += client.get_table(dest, f"IDENT={filter_literal(new_ident)}")
+                if not created:
+                    created = [r for r in client.get_table(dest, f"GCPCLI_CODE={filter_literal(row.get('GCPCLI_CODE', ''))}")
+                               if r.get("IDENT") not in before]
                 result: dict[str, Any] = {"transforme": True, "devis": numero, "en": key}
                 if created:
                     result["piece_creee"] = [{"numero": r.get("NUMERO_DOC"), "ident": r.get("IDENT"),
