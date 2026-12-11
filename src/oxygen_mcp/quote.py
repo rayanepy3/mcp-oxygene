@@ -331,8 +331,8 @@ def build_quote_xml(preview: QuotePreview, existing_header: Row | None = None, f
             continue
         items = [
             "<GCPLDEV>",
-            # full_lines : mêmes balises que les lignes texte (IDENT / NUMERO vides) et QTE_TRF, comme les lignes
-            # articles enregistrées par Oxygène. Hypothèse pour la mise à jour d'un devis existant.
+            # full_lines (mise à jour d'un devis existant) : sans IDENT / NUMERO vides ni QTE_TRF, Oxygène ignore
+            # la ligne article en silence. Vérifié sur le vrai serveur ; la création n'en a pas besoin.
             "<IDENT></IDENT><NUMERO></NUMERO>" if full_lines else "",
             _el("GCPARTIC_IDENT", line.article_ident), _el("GCPARTIC_CODE", line.article_code),
             _el("DESIG", line.description), _el("DATE_CREATION", quote_date),

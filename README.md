@@ -23,12 +23,13 @@ de préparer des devis complets à partir d'un besoin client.
 | `quote_as_template` | Reprendre un devis existant (client, objet, lignes, prix, remises, textes) pour le dupliquer, le corriger ou s'en servir de modèle |
 | `search_quote_lines` | Retrouver dans les devis passés comment un produit ou une prestation a déjà été chiffré |
 | `preview_quote` | Préparer un devis complet pour un client : articles, quantités, prix, remises par ligne, textes, TVA, totaux HT / TTC et date de validité. C'est un aperçu à valider : rien n'est encore enregistré dans Oxygène |
-| `preview_quote_update` / `apply_quote_update` | ⚠️ **Suspendu** : au premier essai réel, Oxygène a supprimé les lignes articles du devis modifié. En attendant, corriger un devis = nouvelle version + refus de l'ancienne. (Réactivable pour essais avec `OXYGEN_MCP_EXPERIMENTAL_QUOTE_UPDATE=true`.) Prévu : **Modifier un devis existant** en gardant son numéro (lignes, quantités, prix, remises, objet), avec avant / après, sauvegarde du devis d'origine sur le poste et contrôle après écriture. Impossible sur un devis validé ou refusé |
+| `preview_quote_update` / `apply_quote_update` | **Modifier un devis existant** en gardant son numéro (lignes, quantités, prix, remises, objet), avec avant / après, sauvegarde du devis d'origine sur le poste et contrôle après écriture. Impossible sur un devis validé ou refusé |
 | `prepare_quote_refusal` | Passer un devis en « refusé » avec un motif Oxygène (PRIX, SOLUTION, PLUSBESOIN…) |
 | `prepare_quote_validation` | Valider définitivement un devis (accepté) |
 | `prepare_quote_transformation` | Transformer un devis en commande, bon de livraison ou facture |
 | `prepare_client_creation` / `prepare_client_update` | Créer une fiche client (avec famille, mode de règlement et adresse) ou modifier une fiche et son adresse principale (sauvegarde avant modification) |
 | `confirm_oxygen_action` | Exécuter une action `prepare_…` après accord explicite de l'utilisateur |
+| `diagnose_quote_update` | Diagnostic de l'envoi d'une modification, réservé aux devis dont l'objet contient « TEST CLAUDE » |
 | `create_quote` | Enregistrer dans Oxygène le devis d'un aperçu validé, renvoyer son numéro et signaler tout écart entre les totaux d'Oxygène et ceux de l'aperçu |
 
 Exemple de demande : « La mairie de X veut 4 bornes Wi-Fi et l'installation : prépare-moi un devis en
