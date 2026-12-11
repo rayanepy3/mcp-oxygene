@@ -15,7 +15,7 @@ de préparer des devis complets à partir d'un besoin client.
 | `export_quote_pdf` | Exporter un devis en PDF avec un modèle d'impression Oxygène et l'enregistrer sur le poste (dossier `Documents\Oxygene PDF` par défaut). Ne modifie rien dans Oxygène |
 | `read_oxygen_table` | Lire une table Oxygène en **lecture seule** (commandes, factures, livraisons, stock, historique d'un client…), avec filtre, choix des colonnes et 200 lignes au plus |
 | `search_clients` | Chercher un client par nom, code client, SIRET ou ville (accents et majuscules ignorés, plusieurs mots possibles) |
-| `get_client` | Afficher la fiche d'un client (coordonnées, adresse, SIRET, mode de règlement) et ses 10 derniers devis |
+| `get_client` | Afficher la fiche d'un client (coordonnées, adresse, SIRET, régime fiscal) et ses 10 derniers devis |
 | `search_articles` | Chercher des articles dans le catalogue par code ou désignation, avec leur prix HT |
 | `get_article` | Afficher le détail d'un article : prix HT, taux de TVA, texte descriptif long |
 | `list_quotes` | Lister les devis, du plus récent au plus ancien, filtrés par client, par mots-clés ou par date |
@@ -27,7 +27,7 @@ de préparer des devis complets à partir d'un besoin client.
 | `prepare_quote_refusal` | Passer un devis en « refusé » avec un motif Oxygène (PRIX, SOLUTION, PLUSBESOIN…) |
 | `prepare_quote_validation` | Valider définitivement un devis (accepté) |
 | `prepare_quote_transformation` | Transformer un devis en commande, bon de livraison ou facture |
-| `prepare_client_creation` / `prepare_client_update` | Créer une fiche client (avec famille, mode de règlement et adresse) ou modifier une fiche et son adresse principale (sauvegarde avant modification) |
+| `prepare_client_creation` / `prepare_client_update` | Créer une fiche client (avec famille, régime fiscal et adresse) ou modifier une fiche et son adresse principale (sauvegarde avant modification) |
 | `confirm_oxygen_action` | Exécuter une action `prepare_…` après accord explicite de l'utilisateur |
 | `diagnose_quote_update` | Diagnostic de l'envoi d'une modification, réservé aux devis dont l'objet contient « TEST CLAUDE » |
 | `create_quote` | Enregistrer dans Oxygène le devis d'un aperçu validé, renvoyer son numéro et signaler tout écart entre les totaux d'Oxygène et ceux de l'aperçu |
@@ -43,8 +43,8 @@ Autres exemples :
 - « Qu'est-ce que la mairie de X nous a déjà acheté cette année ? » (lecture des factures avec `read_oxygen_table`).
 
 ### Sécurités
-- `create_quote` est le **seul** outil qui modifie Oxygène. Il est désactivé tant que
-  `OXYGEN_MCP_WRITE_ENABLED=true` n'est pas dans le `.env`.
+- Les outils qui modifient Oxygène (`create_quote`, `apply_quote_update`, `confirm_oxygen_action`) sont
+  désactivés tant que `OXYGEN_MCP_WRITE_ENABLED=true` n'est pas dans le `.env`.
 - Toute écriture passe par un aperçu ou un résumé (`preview_…` / `prepare_…`), puis une confirmation explicite ;
   une action ne s'exécute qu'une fois. Les opérations d'écriture possibles sont une liste fermée (SetDevis,
   SetClient, SetAdresse, RefuseDevis, ValideDocument, TransformerDocument) : aucune suppression, aucune
@@ -129,7 +129,7 @@ essayée une première fois sur un élément sans enjeu : dupliquer un devis pui
 ou transformer en commande un devis de test, créer un client de test. Ne pas faire le premier essai de
 transformation sur une facture.
 
-## Autoriser la création de devis
+## Autoriser les écritures dans Oxygène
 Une fois les aperçus validés en lecture seule, ajouter dans le `.env` :
 ```
 OXYGEN_MCP_WRITE_ENABLED=true
@@ -167,7 +167,7 @@ puis relancer Claude Desktop.
 | `OXYGEN_CA_CERT_PATH` | Certificat racine à approuver en plus de Windows | vide |
 | `OXYGEN_PDF_DIR` | Dossier où enregistrer les PDF exportés | `Documents\Oxygene PDF` |
 | `OXYGEN_QUOTE_PDF_TEMPLATE` | Modèle d'impression utilisé par défaut pour les devis (voir `list_print_templates`) | vide |
-| `OXYGEN_MCP_WRITE_ENABLED` | Autorise `create_quote` | `false` |
+| `OXYGEN_MCP_WRITE_ENABLED` | Autorise les écritures dans Oxygène (création et modification de devis, fiches client, refus, validation, transformation) | `false` |
 | `OXYGEN_MCP_KEEP_SESSION` | Garde la session Oxygène ouverte entre deux demandes | `false` |
 | `OXYGEN_ALLOW_INSECURE_HTTP` | Accepte une adresse `http://` (mot de passe en clair) | `false` |
 
