@@ -1018,7 +1018,8 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
         """Prépare la création d'une fiche client (prospect) dans Oxygène, sans rien écrire.
 
         family_code : famille client (table GCPFCLT : ADM, SOCIETE, PART, ECOLE, ASSO, PARTENAI, SANTE…).
-        payment_mode_ident : mode de règlement (table GCPREGM) ; vide = le plus utilisé par les clients existants.
+        payment_mode_ident : régime fiscal / TVA (table GCPREGM : 1 ASSUJ assujetti, 2 UE, 3 HORS_UE, 4 EXO) ;
+        vide = le plus utilisé par les clients existants. (Nom historique du paramètre : ce n'est pas le mode de règlement.)
         extra_address_fields : autres champs de l'adresse (table GCPADR), ex. téléphone ou e-mail.
         """
         def action():
@@ -1044,8 +1045,8 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 best = max(counts, key=counts.get) if counts else None
                 mode = next((m for m in modes if m.get("IDENT") == best), None)
             if not mode:
-                return {"erreur": "Mode de règlement introuvable.",
-                        "modes": [{"ident": m.get("IDENT"), "libelle": m.get("DESIG")} for m in modes]}
+                return {"erreur": "Régime fiscal introuvable.",
+                        "regimes": [{"ident": m.get("IDENT"), "libelle": m.get("DESIG")} for m in modes]}
             extra = checked_changes(extra_address_fields, {}, "adresse")
             cli_record = {
                 "IDENT": "", "CODE": code_clean, "DESIG": name.strip(), "SIRET": (siret or "").strip(),
@@ -1084,7 +1085,7 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 "action": "Créer une fiche client",
                 "client": {"code": code_clean, "nom": name.strip(), "siret": siret or None,
                            "famille": f"{family.get('CODE')} - {family.get('DESIG')}",
-                           "mode_de_reglement": mode.get("DESIG") or mode.get("IDENT")},
+                           "regime_fiscal": mode.get("DESIG") or mode.get("IDENT")},
                 "adresse": {k: v for k, v in adr_record.items() if k in {"ADRESSE", "CP", "VILLE", "PAYS", *extra}},
             }, execute)
         return run(action)

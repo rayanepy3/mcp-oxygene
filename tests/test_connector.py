@@ -339,7 +339,7 @@ def test_client_creation_and_update(tmp_path):
                                  address="a", postal_code="1", city="c")["erreur"]
     action = call(server, "prepare_client_creation", code="bainsmuni", name="Bains Municipaux", family_code="adm",
                   address="10 Bd de la Victoire", postal_code="67000", city="Strasbourg", siret="84814574400027")
-    assert action["client"]["famille"] == "ADM - Administration" and action["client"]["mode_de_reglement"] == "Virement 30 jours"
+    assert action["client"]["famille"] == "ADM - Administration" and action["client"]["regime_fiscal"] == "Virement 30 jours"
     done = call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
     assert done["cree"] and "attention" not in done and len(done["etapes"]) == 3
     created = next(c for c in fake.tables["GCPCLI"] if c["CODE"] == "BAINSMUNI")
