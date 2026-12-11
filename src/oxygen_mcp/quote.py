@@ -307,7 +307,7 @@ def _text_line_xml(description: str, quote_date: str, style: str, chapter: int |
     ])
 
 
-def build_quote_xml(preview: QuotePreview, existing_header: Row | None = None) -> str:
+def build_quote_xml(preview: QuotePreview, existing_header: Row | None = None, full_lines: bool = False) -> str:
     """XML SetDevis. Avec existing_header (modification), l'IDENT, le numéro, les dates, le contact, les adresses
     et les références du devis d'origine sont conservés : Oxygène met à jour ce devis au lieu d'en créer un."""
     quote_date = to_oxygen_datetime(preview.quote_date)
@@ -331,6 +331,9 @@ def build_quote_xml(preview: QuotePreview, existing_header: Row | None = None) -
             continue
         items = [
             "<GCPLDEV>",
+            # full_lines : mêmes balises que les lignes texte (IDENT / NUMERO vides) et QTE_TRF, comme les lignes
+            # articles enregistrées par Oxygène. Hypothèse pour la mise à jour d'un devis existant.
+            "<IDENT></IDENT><NUMERO></NUMERO>" if full_lines else "",
             _el("GCPARTIC_IDENT", line.article_ident), _el("GCPARTIC_CODE", line.article_code),
             _el("DESIG", line.description), _el("DATE_CREATION", quote_date),
             _el("QTE", fmt(line.quantity)), _el("PUHT", fmt(line.unit_price)), _el("HT", fmt(line.amount_excl_tax)),
@@ -341,6 +344,8 @@ def build_quote_xml(preview: QuotePreview, existing_header: Row | None = None) -
             # MT est indispensable : sans lui la TVA/TTC d'entête peut être recalculée à zéro.
             _el("MT", fmt(line.amount_excl_tax)),
         ]
+        if full_lines:
+            items += [_el("QTE_TRF", fmt(line.quantity)), _el("PRIX", fmt(line.unit_price))]
         if line.supplier_reference:
             items.append(_el("INFO1", line.supplier_reference))
         items.append("</GCPLDEV>")
