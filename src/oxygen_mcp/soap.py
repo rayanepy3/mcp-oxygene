@@ -262,10 +262,17 @@ def xml_to_records(xml: str) -> dict | str:
     text = (xml or "").strip()
     if not text.startswith("<"):
         return text
+    body = re.sub(r"^<\?xml[^>]*\?>", "", text).strip()
     try:
-        root = ET.fromstring(re.sub(r"^<\?xml[^>]*\?>", "", text).strip())
+        root = ET.fromstring(body)
     except ET.ParseError:
-        return text
+        # Oxygène renvoie parfois des < ou & non échappés dans les valeurs (ex. NUMERO « 00000487|0<000 »).
+        repaired = re.sub(r"<(?![A-Za-z_/?!])", "&lt;", body)
+        repaired = re.sub(r"&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)", "&amp;", repaired)
+        try:
+            root = ET.fromstring(repaired)
+        except ET.ParseError:
+            return text
     container = root
     for element in root.iter():
         if _local(element.tag) == "NewDataSet":
@@ -280,3 +287,42 @@ def xml_to_records(xml: str) -> dict | str:
             continue
         tables.setdefault(name, []).append(_element_to_record(child) if len(child) else (child.text or "").strip())
     return tables
+
+
+def oxygen_refusal(xml: str) -> str | None:
+    """Refus renvoyé par Oxygène : <ERROR>, <RESULTAT><LIB>NOK</LIB><MSG>…</MSG>, ou code technique (E_…, NOK)."""
+    error = business_error(xml)
+    if error:
+        return f"[{error[0]}] {error[1]}"
+    match = re.search(r"<LIB\b[^>]*>\s*(NOK|KO|ERREUR|ERROR)\s*</LIB>", xml, re.I)
+    if match:
+        msg = re.search(r"<MSG\b[^>]*>([\s\S]*?)</MSG>", xml, re.I)
+        return decode_xml_entities(msg.group(1)).strip() if msg else match.group(1)
+    code = result_code(xml)
+    if code and len(code) < 80 and is_technical_text(code):
+        return code
+    return None
+
+
+def find_values(data, key: str) -> list[str]:
+    """Toutes les valeurs d'un champ (ex. IDENT) dans un résultat xml_to_records, en profondeur."""
+    found: list[str] = []
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if k == key and isinstance(v, str) and v.strip():
+                found.append(v.strip())
+            else:
+                found.extend(find_values(v, key))
+    elif isinstance(data, list):
+        for item in data:
+            found.extend(find_values(item, key))
+    return found
+
+
+def record_xml(table: str, record: dict[str, str]) -> str:
+    """Enregistrement Oxygène au format attendu par les opérations Set… (même enveloppe que SetDevis)."""
+    fields = "".join(
+        f"<{name}></{name}>" if str(value) == "" else f"<{name}>{escape_xml(str(value))}</{name}>"
+        for name, value in record.items()
+    )
+    return f'<?xml version="1.0" encoding="utf-8"?><DataSet><NewDataSet><{table}>{fields}</{table}></NewDataSet></DataSet>'

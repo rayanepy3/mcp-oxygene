@@ -54,7 +54,7 @@ def resolve_customer(row: Row) -> Customer:
 
 @dataclass
 class QuoteLine:
-    kind: str  # "ARTICLE" ou "TEXT"
+    kind: str  # "ARTICLE", "TEXT", "TITLE" (titre de chapitre) ou "TOTAL" (total de chapitre)
     description: str
     article_ident: str | None = None
     article_code: str | None = None
@@ -66,6 +66,7 @@ class QuoteLine:
     tax_amount: float = 0.0
     supplier_reference: str | None = None
     discount_pct: float = 0.0
+    chapter: int | None = None
 
 
 @dataclass
@@ -118,6 +119,10 @@ class QuotePreview:
                     **({"remise_pct": line.discount_pct} if line.discount_pct else {}),
                 }
                 if line.kind == "ARTICLE"
+                else {"type": "chapitre", "texte": line.description}
+                if line.kind == "TITLE"
+                else {"type": "total_chapitre", "texte": line.description, "total_ht": line.amount_excl_tax}
+                if line.kind == "TOTAL"
                 else {"type": "commentaire", "texte": line.description}
                 for line in self.lines
             ],
@@ -154,6 +159,7 @@ class DraftLine:
     designation: str | None = None  # remplace la désignation catalogue (articles génériques)
     comments_before: list[str] = field(default_factory=list)  # titres de section, etc.
     discount_pct: float = 0.0  # remise en % sur la ligne
+    chapter: str | None = None  # chapitre Oxygène (titre + total automatique), ex. « MATERIEL ET INSTALLATION »
 
 
 def _add_comments(preview: "QuotePreview", comments: list[str]) -> None:
@@ -195,6 +201,17 @@ def build_preview(
         default_depot_ident=default_depot_ident,
     )
 
+    chapter_name: str | None = None
+    chapter_number = 0
+    chapter_total = 0.0
+
+    def close_chapter() -> None:
+        if chapter_name:
+            preview.lines.append(QuoteLine(
+                kind="TOTAL", description=f"Total {chapter_name}"[:96],
+                amount_excl_tax=round_money(chapter_total), chapter=chapter_number,
+            ))
+
     for draft in lines:
         article = draft.article
         ident = (article.get("IDENT") or "").strip()
@@ -214,8 +231,8 @@ def build_preview(
         if draft.quantity <= 0:
             raise ValueError(f"Quantité invalide pour l'article {code}.")
         discount = float(draft.discount_pct or 0)
-        if not 0 <= discount < 100:
-            raise ValueError(f"Remise invalide pour l'article {code} : {discount} % (entre 0 et 99,99).")
+        if not 0 <= discount <= 100:
+            raise ValueError(f"Remise invalide pour l'article {code} : {discount} % (entre 0 et 100).")
 
         # Désignation article + texte détaillé, sans répéter la désignation.
         detail_lines = [
@@ -231,6 +248,13 @@ def build_preview(
                 f"le surplus est mis en {len(overflow)} ligne(s) commentaire sous l'article."
             )
 
+        wanted_chapter = (draft.chapter or "").strip() or None
+        if wanted_chapter != chapter_name:
+            close_chapter()
+            chapter_name, chapter_total = wanted_chapter, 0.0
+            if chapter_name:
+                chapter_number += 1
+                preview.lines.append(QuoteLine(kind="TITLE", description=chapter_name[:96], chapter=chapter_number))
         _add_comments(preview, draft.comments_before)
         amount = round_money(draft.quantity * unit_price * (1 - discount / 100))
         tax = round_money(amount * draft.vat_rate / 100)
@@ -248,10 +272,12 @@ def build_preview(
             supplier_reference=(draft.supplier_reference or None),
             discount_pct=discount,
         ))
+        chapter_total += amount
         for comment in overflow:
             preview.lines.append(QuoteLine(kind="TEXT", description=comment))
         _add_comments(preview, draft.comments_after)
 
+    close_chapter()
     return preview
 
 
@@ -261,7 +287,29 @@ def _el(name: str, value: object) -> str:
     return f"<{name}>{escape_xml(str(value))}</{name}>"
 
 
-def build_quote_xml(preview: QuotePreview) -> str:
+# Champs d'entête d'un devis existant conservés lors d'une modification (contact, adresses, références…).
+PRESERVED_HEADER_FIELDS = (
+    "IDENT", "NUMERO_DOC", "ORIGINE", "DATE_CREATION", "DATE_LIVRAISON", "DATE_FIN_VALIDITE",
+    "GCPADRF_IDENT", "GCPADRL_IDENT", "GCPADRS_IDENT", "GCPCONTA_IDENT", "GCPEXP_IDENT", "GCPTRA_IDENT",
+    "GCPREPR_IDENT", "GCPAPPOR_IDENT", "GCPREG_IDENT", "GCPSOUCH_IDENT", "INFO1", "INFO2", "INFO3", "INFO4",
+    "REFCLI", "NBRE_JOURS",
+)
+
+
+def _text_line_xml(description: str, quote_date: str, style: str, chapter: int | None = None, total: float = 0.0) -> str:
+    return "".join([
+        "<GCPLDEV>", "<IDENT></IDENT>", "<NUMERO></NUMERO>",
+        _el("DESIG", description), _el("DATE_CREATION", quote_date),
+        _el("QTE", "0.00"), _el("PUHT", "0.00"), _el("HT", "0.00"), _el("TAUX_REMISE", "0.00"),
+        _el("QTT", "0.00"), _el("STYLE", style), _el("DETAIL", "0"), _el("QTE_SOLDEE", "0.00"),
+        _el("COUTDEEE", "0.00"), _el("PUHTDEEE", "0.00"), _el("HTDEEE", fmt(total)),
+        _el("MT", fmt(total)), _el("CHAPITRE", chapter), _el("QTE_TRF", "0.00"), "</GCPLDEV>",
+    ])
+
+
+def build_quote_xml(preview: QuotePreview, existing_header: Row | None = None) -> str:
+    """XML SetDevis. Avec existing_header (modification), l'IDENT, le numéro, les dates, le contact, les adresses
+    et les références du devis d'origine sont conservés : Oxygène met à jour ce devis au lieu d'en créer un."""
     quote_date = to_oxygen_datetime(preview.quote_date)
     valid_until = to_oxygen_datetime(preview.valid_until)
     article_lines = preview.article_lines
@@ -273,14 +321,13 @@ def build_quote_xml(preview: QuotePreview) -> str:
     parts: list[str] = []
     for line in preview.lines:
         if line.kind == "TEXT":
-            parts.append("".join([
-                "<GCPLDEV>", "<IDENT></IDENT>", "<NUMERO></NUMERO>",
-                _el("DESIG", line.description), _el("DATE_CREATION", quote_date),
-                _el("QTE", "0.00"), _el("PUHT", "0.00"), _el("HT", "0.00"), _el("TAUX_REMISE", "0.00"),
-                _el("QTT", "0.00"), _el("STYLE", "0"), _el("DETAIL", "0"), _el("QTE_SOLDEE", "0.00"),
-                _el("COUTDEEE", "0.00"), _el("PUHTDEEE", "0.00"), _el("HTDEEE", "0.00"),
-                _el("MT", "0.00"), _el("QTE_TRF", "0.00"), "</GCPLDEV>",
-            ]))
+            parts.append(_text_line_xml(line.description, quote_date, "0"))
+            continue
+        if line.kind == "TITLE":
+            parts.append(_text_line_xml(line.description, quote_date, "3", line.chapter))
+            continue
+        if line.kind == "TOTAL":
+            parts.append(_text_line_xml(line.description, quote_date, "4", line.chapter, line.amount_excl_tax))
             continue
         items = [
             "<GCPLDEV>",
@@ -301,28 +348,46 @@ def build_quote_xml(preview: QuotePreview) -> str:
 
     ht, tva, ttc, qty = preview.amount_excl_tax, preview.tax_amount, preview.amount_incl_tax, preview.total_quantity
     c = preview.customer
+    # None = balise omise ; "" = balise présente mais vide (Oxygène attribue la valeur).
+    header: list[tuple[str, object]] = [
+        ("IDENT", ""), ("NUMERO_DOC", ""), ("DESIG", preview.title), ("ORIGINE", ""),
+        ("DATE_CREATION", quote_date), ("DATE_LIVRAISON", ""), ("VALIDEE", "0"),
+        ("GCPCLI_IDENT", c.ident), ("GCPCLI_CODE", c.code), ("GCPCLI_DESIG", c.designation),
+        ("GCPADRF_IDENT", c.billing_address_ident), ("GCPADRL_IDENT", c.delivery_address_ident),
+        ("GCPCONTA_IDENT", ""), ("GCPREGM_IDENT", c.payment_mode_ident),
+        ("GCPEXP_IDENT", ""), ("GCPTRA_IDENT", ""), ("GCPREPR_IDENT", ""),
+        ("GCPAPPOR_IDENT", ""), ("GCPREG_IDENT", ""), ("GCPSOUCH_IDENT", ""),
+        ("BRUT", fmt(ht)), ("HT", fmt(ht)), ("TVA", fmt(tva)), ("TPF", "0.00"), ("TTC", fmt(ttc)),
+        ("TAUX_REMISE", "0.00"), ("REMISE", "0.00"), ("TAUX_ESCOMPTE", "0.00"), ("ESCOMPTE", "0.00"),
+        ("PORT_HT", "0.00"), ("PORT_TVA_IDENT", port_vat), ("PORT_TVA", "0.00"), ("PORT_TTC", "0.00"),
+        ("FRAIS_HT", "0.00"), ("FRAIS_TVA_IDENT", frais_vat), ("FRAIS_TVA", "0.00"), ("FRAIS_TTC", "0.00"),
+        ("ACOMPTE", "0.00"), ("NET_A_PAYER", fmt(ttc)), ("QTNT", fmt(qty)), ("QTT", fmt(qty)),
+        ("NBRE_JOURS", "0"), ("ARRETE", "N"), ("MONNAIE_IDENT", c.currency),
+        ("DATE_FIN_VALIDITE", valid_until), ("MTNT_HT", fmt(ht)), ("MTNT_TTC", fmt(ttc)),
+        ("PAIEANTICIPE", params.get("PAIEANTICIPE")), ("PENRETARD", params.get("PENRETARD")),
+        ("RESPROPRIETE", params.get("RESPROPRIETE")), ("HTDEEE", fmt(ht)),
+        ("MODE_CALCUL", "HT"), ("AC_TRF", "0.00"),
+    ]
+    if existing_header:
+        present = {name for name, _ in header}
+        values = dict(header)
+        for name in PRESERVED_HEADER_FIELDS:
+            value = (existing_header.get(name) or "").strip()
+            if value:
+                values[name] = value
+        header = [(name, values[name]) for name, _ in header]
+        header += [(name, existing_header[name].strip()) for name in PRESERVED_HEADER_FIELDS
+                   if name not in present and (existing_header.get(name) or "").strip()]
+
+    def header_xml(name: str, value: object) -> str:
+        if value is None:
+            return ""
+        return f"<{name}></{name}>" if str(value) == "" else _el(name, value)
+
     return "".join([
         '<?xml version="1.0" encoding="utf-8"?>',
         "<DataSet><NewDataSet><GCPEDEV>",
-        # Champs techniques présents mais vides : Oxygène attribue IDENT et NUMERO_DOC.
-        "<IDENT></IDENT>", "<NUMERO_DOC></NUMERO_DOC>",
-        _el("DESIG", preview.title), "<ORIGINE></ORIGINE>", _el("DATE_CREATION", quote_date),
-        "<DATE_LIVRAISON></DATE_LIVRAISON>", _el("VALIDEE", "0"),
-        _el("GCPCLI_IDENT", c.ident), _el("GCPCLI_CODE", c.code), _el("GCPCLI_DESIG", c.designation),
-        _el("GCPADRF_IDENT", c.billing_address_ident), _el("GCPADRL_IDENT", c.delivery_address_ident),
-        "<GCPCONTA_IDENT></GCPCONTA_IDENT>", _el("GCPREGM_IDENT", c.payment_mode_ident),
-        "<GCPEXP_IDENT></GCPEXP_IDENT>", "<GCPTRA_IDENT></GCPTRA_IDENT>", "<GCPREPR_IDENT></GCPREPR_IDENT>",
-        "<GCPAPPOR_IDENT></GCPAPPOR_IDENT>", "<GCPREG_IDENT></GCPREG_IDENT>", "<GCPSOUCH_IDENT></GCPSOUCH_IDENT>",
-        _el("BRUT", fmt(ht)), _el("HT", fmt(ht)), _el("TVA", fmt(tva)), _el("TPF", "0.00"), _el("TTC", fmt(ttc)),
-        _el("TAUX_REMISE", "0.00"), _el("REMISE", "0.00"), _el("TAUX_ESCOMPTE", "0.00"), _el("ESCOMPTE", "0.00"),
-        _el("PORT_HT", "0.00"), _el("PORT_TVA_IDENT", port_vat), _el("PORT_TVA", "0.00"), _el("PORT_TTC", "0.00"),
-        _el("FRAIS_HT", "0.00"), _el("FRAIS_TVA_IDENT", frais_vat), _el("FRAIS_TVA", "0.00"), _el("FRAIS_TTC", "0.00"),
-        _el("ACOMPTE", "0.00"), _el("NET_A_PAYER", fmt(ttc)), _el("QTNT", fmt(qty)), _el("QTT", fmt(qty)),
-        _el("NBRE_JOURS", "0"), _el("ARRETE", "N"), _el("MONNAIE_IDENT", c.currency),
-        _el("DATE_FIN_VALIDITE", valid_until), _el("MTNT_HT", fmt(ht)), _el("MTNT_TTC", fmt(ttc)),
-        _el("PAIEANTICIPE", params.get("PAIEANTICIPE")), _el("PENRETARD", params.get("PENRETARD")),
-        _el("RESPROPRIETE", params.get("RESPROPRIETE")), _el("HTDEEE", fmt(ht)),
-        _el("MODE_CALCUL", "HT"), _el("AC_TRF", "0.00"),
+        "".join(header_xml(name, value) for name, value in header),
         "".join(parts),
         "</GCPEDEV></NewDataSet></DataSet>",
     ])
@@ -368,9 +433,16 @@ def quote_to_template(header: Row, lines: list[Row]) -> dict:
     template_lines: list[dict] = []
     pending: list[str] = []
     warnings: list[str] = []
+    chapter: str | None = None
     for row in ordered:
         code = (row.get("GCPARTIC_CODE") or "").strip()
         text = (row.get("DESIG") or "").replace("\r\n", "\n").strip()
+        style = (row.get("STYLE") or "").strip()
+        if not code and style == "3":  # titre de chapitre
+            chapter = text or None
+            continue
+        if not code and style == "4":  # total de chapitre : recalculé automatiquement
+            continue
         if not code:
             if text:
                 (template_lines[-1]["comments_after"] if template_lines and not pending else pending).append(text)
@@ -389,6 +461,8 @@ def quote_to_template(header: Row, lines: list[Row]) -> dict:
             "comments_before": pending,
             "comments_after": [],
         }
+        if chapter:
+            line["chapter"] = chapter
         if (row.get("INFO1") or "").strip():
             line["supplier_reference"] = row["INFO1"].strip()
         template_lines.append(line)

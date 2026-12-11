@@ -38,6 +38,7 @@ from oxygen_mcp.soap import (
     normalize_namespace,
     result_code,
     wsdl_operation_parameters,
+    oxygen_refusal,
     wsdl_operations_detail,
     xml_to_records,
 )
@@ -51,6 +52,9 @@ PDF_POLL_SECONDS = 1.5
 
 # Opérations de lecture qu'un outil générique peut appeler : rien qui écrive, supprime ou administre Oxygène.
 READ_ONLY_EXTRA = {"ListeEtats", "SessionActive"}
+
+# Seules écritures que le connecteur sait faire (toujours après aperçu et confirmation de l'utilisateur).
+WRITE_OPERATIONS = {"SetDevis", "SetClient", "SetAdresse", "ValideDocument", "RefuseDevis", "TransformerDocument"}
 
 
 def is_read_only_operation(name: str) -> bool:
@@ -397,6 +401,38 @@ class OxygenClient:
                 time.sleep(PDF_POLL_SECONDS)
 
     # ------------------------------------------------------------------ écriture
+
+    def write(self, operation: str, parameters: dict[str, str | int], invalidate: tuple[str, ...] = ()) -> str:
+        """Écriture dans Oxygène (liste fermée d'opérations). Lève une erreur si Oxygène refuse."""
+        if operation not in WRITE_OPERATIONS:
+            raise ValueError(f"Écriture {operation} non autorisée par le connecteur.")
+        if not self.config.write_enabled:
+            raise OxygenWriteDisabledError(
+                "Les écritures dans Oxygène sont désactivées. "
+                "Mets OXYGEN_MCP_WRITE_ENABLED=true dans le fichier .env du connecteur pour les autoriser."
+            )
+        with self.session():
+            if not self._authenticated:
+                self._login()
+            try:
+                xml = self._invoke(operation, parameters)
+            except OxygenTransportError as exc:
+                raise OxygenTransportError(
+                    f"Échec réseau pendant {operation} : l'opération a peut-être été faite quand même. "
+                    "Vérifie dans Oxygène avant de relancer."
+                ) from exc
+            if is_not_identified(xml):
+                self._authenticated = False
+                self._login()
+                xml = self._invoke(operation, parameters)
+                if is_not_identified(xml):
+                    raise OxygenAuthError(f"{operation} refusé (session Oxygène non identifiée) même après reconnexion.")
+            for table in invalidate:
+                self.invalidate_cache(table)
+            refusal = oxygen_refusal(xml)
+            if refusal:
+                raise OxygenBusinessError(operation, "REFUS", refusal)
+            return xml
 
     def set_devis(self, xml_value: str) -> str:
         if not self.config.write_enabled:

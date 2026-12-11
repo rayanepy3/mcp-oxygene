@@ -23,6 +23,12 @@ de préparer des devis complets à partir d'un besoin client.
 | `quote_as_template` | Reprendre un devis existant (client, objet, lignes, prix, remises, textes) pour le dupliquer, le corriger ou s'en servir de modèle |
 | `search_quote_lines` | Retrouver dans les devis passés comment un produit ou une prestation a déjà été chiffré |
 | `preview_quote` | Préparer un devis complet pour un client : articles, quantités, prix, remises par ligne, textes, TVA, totaux HT / TTC et date de validité. C'est un aperçu à valider : rien n'est encore enregistré dans Oxygène |
+| `preview_quote_update` / `apply_quote_update` | **Modifier un devis existant** en gardant son numéro (lignes, quantités, prix, remises, objet), avec avant / après, sauvegarde du devis d'origine sur le poste et contrôle après écriture. Impossible sur un devis validé ou refusé |
+| `prepare_quote_refusal` | Passer un devis en « refusé » avec un motif Oxygène (PRIX, SOLUTION, PLUSBESOIN…) |
+| `prepare_quote_validation` | Valider définitivement un devis (accepté) |
+| `prepare_quote_transformation` | Transformer un devis en commande, bon de livraison ou facture |
+| `prepare_client_creation` / `prepare_client_update` | Créer une fiche client (avec famille, mode de règlement et adresse) ou modifier une fiche et son adresse principale (sauvegarde avant modification) |
+| `confirm_oxygen_action` | Exécuter une action `prepare_…` après accord explicite de l'utilisateur |
 | `create_quote` | Enregistrer dans Oxygène le devis d'un aperçu validé, renvoyer son numéro et signaler tout écart entre les totaux d'Oxygène et ceux de l'aperçu |
 
 Exemple de demande : « La mairie de X veut 4 bornes Wi-Fi et l'installation : prépare-moi un devis en
@@ -38,6 +44,12 @@ Autres exemples :
 ### Sécurités
 - `create_quote` est le **seul** outil qui modifie Oxygène. Il est désactivé tant que
   `OXYGEN_MCP_WRITE_ENABLED=true` n'est pas dans le `.env`.
+- Toute écriture passe par un aperçu ou un résumé (`preview_…` / `prepare_…`), puis une confirmation explicite ;
+  une action ne s'exécute qu'une fois. Les opérations d'écriture possibles sont une liste fermée (SetDevis,
+  SetClient, SetAdresse, RefuseDevis, ValideDocument, TransformerDocument) : aucune suppression, aucune
+  opération d'administration (`Sys…`, `SetTable`, `DeleteTableItem`, `Appliquer`).
+- Avant de modifier un devis ou une fiche client, l'original est sauvegardé dans `Documents\Oxygene sauvegardes`.
+- Une facture et une validation de devis sont définitives : Claude le rappelle avant de demander l'accord.
 - `read_oxygen_table` ne fait que lire : les noms de table sont contrôlés et les filtres contenant `;`, `--`
   ou une commande SQL (`DELETE`, `UPDATE`, `INSERT`, `DROP`…) sont refusés.
 - Il exige un aperçu préalable (`preview_quote`) validé par l'utilisateur ; un aperçu ne sert qu'une fois (pas de doublon).
@@ -109,6 +121,12 @@ Enregistrer, **quitter complètement** Claude Desktop (icône près de l'horloge
 
 ### 6. Vérifier
 Dans Claude : « montre-moi les 5 derniers devis Oxygène ».
+
+## Premiers essais des écritures
+Les formats des modifications ont été établis à partir des données réelles, mais chaque écriture doit être
+essayée une première fois sur un élément sans enjeu : dupliquer un devis puis **modifier la copie**, refuser
+ou transformer en commande un devis de test, créer un client de test. Ne pas faire le premier essai de
+transformation sur une facture.
 
 ## Autoriser la création de devis
 Une fois les aperçus validés en lecture seule, ajouter dans le `.env` :

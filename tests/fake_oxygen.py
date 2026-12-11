@@ -25,6 +25,8 @@ WSDL = f"""<?xml version="1.0"?>
 <wsdl:operation name="GetArticleTexte"/><wsdl:operation name="SetDevis"/>
 <wsdl:operation name="GetClient"/><wsdl:operation name="SetTable"/><wsdl:operation name="ListeEtats"/>
 <wsdl:operation name="ImprimerPdfBegin"/><wsdl:operation name="ImprimerPdfEnd"/>
+<wsdl:operation name="SetClient"/><wsdl:operation name="SetAdresse"/><wsdl:operation name="RefuseDevis"/>
+<wsdl:operation name="ValideDocument"/><wsdl:operation name="TransformerDocument"/>
 </wsdl:portType></wsdl:definitions>"""
 
 CLIENTS = [
@@ -62,6 +64,18 @@ def _result(op: str, inner: str) -> str:
 
 class FakeOxygen:
     def __init__(self, login_ok: bool = True):
+        import copy
+
+        self.tables = {
+            "GCPCLI": copy.deepcopy(CLIENTS), "GCPARTIC": copy.deepcopy(ARTICLES), "GCPEDEV": copy.deepcopy(QUOTES),
+            "GCPLDEV": [], "GCPEFAC": copy.deepcopy(INVOICES), "GCPECOM": [], "GCPEBL": [],
+            "GCPADR": [{"IDENT": "A1", "COMPOSANT": "GCPCLI", "COMPOSANT_IDENT": "C1", "ADRESSE": "1 place", "CP": "67000", "VILLE": "STRASBOURG"}],
+            "GCPREFUS": [{"IDENT": "1", "CODE": "PRIX", "DESIG": "TARIFS OFFRE CONCURRENTE MOINS CHERE"},
+                         {"IDENT": "4", "CODE": "PLUSBESOIN", "DESIG": "PLUS BESOIN"}],
+            "GCPFCLT": [{"IDENT": "1", "CODE": "ADM", "DESIG": "Administration"}, {"IDENT": "2", "CODE": "SOCIETE", "DESIG": "Société"}],
+            "GCPREGM": [{"IDENT": "R1", "DESIG": "Virement 30 jours"}],
+        }
+        self.writes: list[tuple[str, str]] = []
         self.login_ok = login_ok
         self.calls: list[str] = []
         self.set_devis_payloads: list[str] = []
@@ -89,10 +103,10 @@ class FakeOxygen:
             return httpx.Response(200, text=_result(op, "<Result>E_NOTIDENTIFIED</Result>"))
         if op == "GetTable":
             table, flt = param("table"), param("filter")
-            if table not in {"GCPCLI", "GCPARTIC", "GCPEDEV", "GCPLDEV", "GCPEFAC"}:
+            if table not in self.tables:
                 return httpx.Response(500, text="<soap:Envelope><soap:Body><soap:Fault><faultcode>soap:Server</faultcode>"
                                                 "<faultstring>Table inconnue</faultstring></soap:Fault></soap:Body></soap:Envelope>")
-            source = {"GCPCLI": CLIENTS, "GCPARTIC": ARTICLES, "GCPEDEV": QUOTES, "GCPLDEV": [], "GCPEFAC": INVOICES}[table]
+            source = self.tables[table]
             m = re.match(r"(\w+)='(.*)'$", flt)
             rows = [r for r in source if r.get(m.group(1)) == m.group(2)] if m else source
             return httpx.Response(200, text=_result(op, "<NewDataSet>" + "".join(_xml_row(table, r) for r in rows) + "</NewDataSet>"))
@@ -107,6 +121,33 @@ class FakeOxygen:
         if op == "SetDevis":
             self.set_devis_payloads.append(param("value"))
             return httpx.Response(200, text=_result(op, "<NewDataSet><GCPEDEV><IDENT>D99</IDENT><NUMERO_DOC>DE26000500</NUMERO_DOC></GCPEDEV></NewDataSet>"))
+        if op in {"SetClient", "SetAdresse"}:
+            value = param("value")
+            self.writes.append((op, value))
+            table = "GCPCLI" if op == "SetClient" else "GCPADR"
+            record = dict(re.findall(r"<(\w+)>([^<]*)</\1>", value))
+            if "<VILLE>REFUSE</VILLE>" in value:
+                return httpx.Response(200, text=_result(op, "<NewDataSet><WEBS_ADR><RESULTAT><LIB>NOK</LIB><MSG>Ville refusée</MSG></RESULTAT></WEBS_ADR></NewDataSet>"))
+            rows = self.tables[table]
+            existing = next((r for r in rows if record.get("IDENT") and r.get("IDENT") == record["IDENT"]), None)
+            if existing:
+                existing.update(record)
+            else:
+                record["IDENT"] = f"N{len(rows) + 1}"
+                rows.append(record)
+            return httpx.Response(200, text=_result(op, f"<NewDataSet><{table}><IDENT>{record['IDENT']}</IDENT></{table}></NewDataSet>"))
+        if op in {"RefuseDevis", "ValideDocument", "TransformerDocument"}:
+            self.writes.append((op, body))
+            quote = next(q for q in self.tables["GCPEDEV"] if q["IDENT"] == param("IDENT"))
+            if op == "RefuseDevis":
+                quote["GCPREFUS_IDENT"] = param("IDENT_REFUS")
+            elif op == "ValideDocument":
+                quote["VALIDEE"] = "1"
+            else:
+                dest = self.tables[param("tabledest")]
+                dest.append({"IDENT": f"T{len(dest) + 1}", "NUMERO_DOC": "FA26000999", "GCPCLI_CODE": quote["GCPCLI_CODE"], "HT": quote["HT"]})
+                self.transform_date = param("date")
+            return httpx.Response(200, text=_result(op, "<Result>OK</Result>"))
         if op == "GetClient":
             return httpx.Response(200, text=_result(op, '<NewDataSet><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>'
                                                         "<GCPCLI><IDENT>C1</IDENT><CODE>MAIRIEX</CODE><GCPADR><VILLE>Strasbourg</VILLE></GCPADR></GCPCLI></NewDataSet>"))

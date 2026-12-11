@@ -104,6 +104,11 @@ class OxygenConfig:
         """Dossier où enregistrer les PDF (défaut : Documents\\Oxygene PDF)."""
         return Path(self.pdf_dir).expanduser() if self.pdf_dir else Path.home() / "Documents" / "Oxygene PDF"
 
+    @property
+    def backup_directory(self) -> Path:
+        """Sauvegardes prises avant chaque modification dans Oxygène (devis, fiches client)."""
+        return self.pdf_directory.parent / "Oxygene sauvegardes"
+
     def validate(self) -> None:
         if self.ca_cert_path and not Path(self.ca_cert_path).expanduser().is_file():
             raise OxygenConfigError(f"OXYGEN_CA_CERT_PATH : fichier introuvable ({self.ca_cert_path}).")
