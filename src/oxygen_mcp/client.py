@@ -39,12 +39,22 @@ from oxygen_mcp.soap import (
     result_code,
     wsdl_operation_parameters,
     wsdl_operations_detail,
+    xml_to_records,
 )
 from oxygen_mcp.text import article_text_from_row, normalize_article_text, search_rows
 
 logger = logging.getLogger(__name__)
 
 CATALOG_CACHE_SECONDS = 5 * 60
+PDF_TIMEOUT_SECONDS = 90
+PDF_POLL_SECONDS = 1.5
+
+# Opérations de lecture qu'un outil générique peut appeler : rien qui écrive, supprime ou administre Oxygène.
+READ_ONLY_EXTRA = {"ListeEtats", "SessionActive"}
+
+
+def is_read_only_operation(name: str) -> bool:
+    return (name.startswith("Get") and len(name) > 3 and name[3].isupper()) or name in READ_ONLY_EXTRA
 
 
 class OxygenWriteDisabledError(Exception):
@@ -334,6 +344,57 @@ class OxygenClient:
             except Exception:
                 continue
         return None
+
+    def read_operation(self, operation: str, parameters: dict[str, str]) -> dict | str:
+        """Appelle une opération de LECTURE du webservice (Get…, ListeEtats) et renvoie le résultat structuré."""
+        operation = (operation or "").strip()
+        if not is_read_only_operation(operation):
+            raise ValueError(
+                f"{operation!r} n'est pas une opération de lecture autorisée (seules Get… et ListeEtats le sont)."
+            )
+        known = {o["operation"]: o["parametres"] for o in wsdl_operations_detail(self._discover())}
+        if operation not in known:
+            raise ValueError(f"L'opération {operation} n'existe pas sur ce webservice Oxygène.")
+        unknown = [k for k in parameters if k not in known[operation]]
+        if unknown:
+            raise ValueError(f"Paramètres inconnus pour {operation} : {', '.join(unknown)}. Attendus : {', '.join(known[operation]) or 'aucun'}.")
+        params = {name: str(parameters.get(name, "")) for name in known[operation]}
+        xml = self._read(operation, params)
+        error = business_error(xml)
+        if error:
+            raise OxygenBusinessError(operation, error[0], error[1])
+        return xml_to_records(xml)
+
+    def print_templates(self, table: str, mode: str = "PIECE") -> dict | str:
+        return xml_to_records(self._read("ListeEtats", {"table": table, "mode": mode}))
+
+    def export_pdf(self, table: str, ident: str, template: str, mode: str = "PIECE") -> bytes:
+        """Imprime une pièce en PDF via ImprimerPdfBegin / ImprimerPdfEnd et renvoie le contenu du PDF."""
+        import base64
+        import binascii
+
+        with self.session():
+            token = decode_xml_text(self._read("ImprimerPdfBegin", {
+                "table": table, "mode": mode, "pathetat": template, "IDENT": ident.strip(),
+            })).strip()
+            token = result_code(token) if token.startswith("<") else token
+            if not token or is_technical_text(token):
+                raise ValueError(f"Oxygène n'a pas lancé l'impression PDF : {token or 'réponse vide'}.")
+            deadline = time.monotonic() + PDF_TIMEOUT_SECONDS
+            last = ""
+            while True:
+                raw = self._read("ImprimerPdfEnd", {"tokenfilename": token}).strip()
+                last = raw
+                candidate = result_code(raw) if raw.startswith("<") else raw
+                try:
+                    data = base64.b64decode(candidate, validate=False)
+                except (binascii.Error, ValueError):
+                    data = b""
+                if data.startswith(b"%PDF"):
+                    return data
+                if time.monotonic() > deadline:
+                    raise ValueError(f"Le PDF n'est pas prêt après {PDF_TIMEOUT_SECONDS} s. Dernière réponse d'Oxygène : {last[:200]}")
+                time.sleep(PDF_POLL_SECONDS)
 
     # ------------------------------------------------------------------ écriture
 

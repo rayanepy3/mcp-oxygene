@@ -55,6 +55,8 @@ class OxygenConfig:
     keep_session: bool = False
     allow_insecure_http: bool = False
     ca_cert_path: str = ""
+    pdf_dir: str = ""
+    quote_pdf_template: str = ""
 
     @classmethod
     def from_env(cls, env_file: str | os.PathLike[str] | None = None) -> "OxygenConfig":
@@ -91,9 +93,16 @@ class OxygenConfig:
             keep_session=_bool(os.getenv("OXYGEN_MCP_KEEP_SESSION"), False),
             allow_insecure_http=_bool(os.getenv("OXYGEN_ALLOW_INSECURE_HTTP"), False),
             ca_cert_path=os.getenv("OXYGEN_CA_CERT_PATH", "").strip().strip('"'),
+            pdf_dir=os.getenv("OXYGEN_PDF_DIR", "").strip().strip('"'),
+            quote_pdf_template=os.getenv("OXYGEN_QUOTE_PDF_TEMPLATE", "").strip().strip('"'),
         )
         config.validate()
         return config
+
+    @property
+    def pdf_directory(self) -> Path:
+        """Dossier où enregistrer les PDF (défaut : Documents\\Oxygene PDF)."""
+        return Path(self.pdf_dir).expanduser() if self.pdf_dir else Path.home() / "Documents" / "Oxygene PDF"
 
     def validate(self) -> None:
         if self.ca_cert_path and not Path(self.ca_cert_path).expanduser().is_file():

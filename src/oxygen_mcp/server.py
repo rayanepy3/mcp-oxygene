@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -54,7 +56,10 @@ Le devis d'origine n'est jamais modifié : la version corrigée est un nouveau d
 Le dire à l'utilisateur.
 
 Questions sur les commandes, factures, livraisons, stock ou l'historique d'un client : read_oxygen_table
-(lecture seule). list_oxygen_operations montre ce que le webservice Oxygène de ce serveur sait faire.
+(lecture seule). list_oxygen_operations montre ce que le webservice Oxygène de ce serveur sait faire,
+et oxygen_read appelle n'importe laquelle de ses opérations de lecture (Get…, ListeEtats).
+
+PDF d'un devis : export_quote_pdf. Il enregistre le PDF sur le poste et renvoie son chemin.
 """
 
 
@@ -209,6 +214,54 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 wanted = {f.strip().upper() for f in fields if f.strip()}
                 rows = [{k: v for k, v in r.items() if k.upper() in wanted} for r in rows]
             return {"table": table, "lignes_trouvees": total, "lignes_renvoyees": len(rows), "lignes": rows}
+        return run(action)
+
+    @mcp.tool()
+    def oxygen_read(operation: str, parameters: dict[str, str] | None = None) -> Any:
+        """Appelle une opération de LECTURE du webservice Oxygène et renvoie ses données.
+
+        Seules les opérations Get… et ListeEtats sont permises (rien n'est modifié dans Oxygène).
+        Exemples : GetClient {"IDENT": "…"}, GetTableSchema {"Base": "GESCOM", "Table": "GCPCLI"},
+        GetLiensPieces {"table": "GCPEDEV", "IDENT": "…"}, GetMotifRefus {"IDENT": ""}.
+        Voir list_oxygen_operations pour les noms et paramètres.
+        """
+        def action():
+            result = client.read_operation(operation, dict(parameters or {}))
+            text = json.dumps(result, ensure_ascii=False)
+            if len(text) > 60_000:
+                return {"tronque": True, "taille": len(text), "debut": text[:60_000]}
+            return result
+        return run(action)
+
+    @mcp.tool()
+    def list_print_templates(table: str = "GCPEDEV", mode: str = "PIECE") -> Any:
+        """Modèles d'impression (états) disponibles dans Oxygène pour une table (GCPEDEV = devis)."""
+        return run(lambda: client.print_templates(check_table_name(table), mode))
+
+    @mcp.tool()
+    def export_quote_pdf(numero: str, template: str | None = None) -> Any:
+        """Exporte un devis Oxygène en PDF et l'enregistre sur ce poste. Ne modifie rien dans Oxygène.
+
+        template : modèle d'impression (valeur donnée par list_print_templates). Vide = modèle réglé dans
+        OXYGEN_QUOTE_PDF_TEMPLATE ; s'il n'y en a pas, la liste des modèles est renvoyée pour en choisir un.
+        """
+        def action():
+            row = client.find_one("GCPEDEV", "NUMERO_DOC", numero)
+            if not row:
+                return {"erreur": f"Aucun devis Oxygène avec le numéro {numero}."}
+            chosen = (template or "").strip() or config.quote_pdf_template
+            if not chosen:
+                return {
+                    "a_faire": "Choisir un modèle d'impression dans cette liste et relancer export_quote_pdf avec template.",
+                    "modeles": client.print_templates("GCPEDEV", "PIECE"),
+                }
+            data = client.export_pdf("GCPEDEV", row.get("IDENT", ""), chosen)
+            folder = config.pdf_directory
+            folder.mkdir(parents=True, exist_ok=True)
+            safe = re.sub(r"[^\w.-]+", "_", f"Devis {row.get('NUMERO_DOC', numero)} {row.get('GCPCLI_DESIG', '')}".strip()).strip("_")
+            path = folder / f"{safe}.pdf"
+            path.write_bytes(data)
+            return {"pdf": str(path), "taille_octets": len(data), "devis": row.get("NUMERO_DOC"), "modele": chosen}
         return run(action)
 
     @mcp.tool()

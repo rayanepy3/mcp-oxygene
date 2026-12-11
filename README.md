@@ -10,6 +10,9 @@ de préparer des devis complets à partir d'un besoin client.
 |---|---|
 | `oxygen_test_connection` | Vérifier que la connexion au webservice Oxygène fonctionne, et lister les noms de ses opérations |
 | `list_oxygen_operations` | Lister les opérations proposées par le webservice Oxygène du serveur, avec leurs paramètres (filtrable par mot) |
+| `oxygen_read` | Appeler n'importe quelle opération de **lecture** du webservice (`Get…`, `ListeEtats`) : fiche client complète, modèle vide d'une table, pièces liées, motifs de refus… Les opérations qui écrivent sont refusées |
+| `list_print_templates` | Lister les modèles d'impression Oxygène d'une table (devis par défaut) |
+| `export_quote_pdf` | Exporter un devis en PDF avec un modèle d'impression Oxygène et l'enregistrer sur le poste (dossier `Documents\Oxygene PDF` par défaut). Ne modifie rien dans Oxygène |
 | `read_oxygen_table` | Lire une table Oxygène en **lecture seule** (commandes, factures, livraisons, stock, historique d'un client…), avec filtre, choix des colonnes et 200 lignes au plus |
 | `search_clients` | Chercher un client par nom, code client, SIRET ou ville (accents et majuscules ignorés, plusieurs mots possibles) |
 | `get_client` | Afficher la fiche d'un client (coordonnées, adresse, SIRET, mode de règlement) et ses 10 derniers devis |
@@ -115,12 +118,21 @@ OXYGEN_MCP_WRITE_ENABLED=true
 puis redémarrer Claude Desktop.
 
 ## Mettre à jour
+**Quitter d'abord complètement Claude Desktop** (sinon `uv sync` échoue : « fichier utilisé par un autre processus »), puis :
 ```powershell
 cd $HOME\Documents\oxygen-mcp
 git pull
 uv sync
 ```
-puis redémarrer Claude Desktop.
+Sans Git sur le poste, remplacer `git pull` par le téléchargement de la dernière version (le `.env` n'est pas touché) :
+```powershell
+$zip = "$env:TEMP\mcp-oxygene.zip"
+Invoke-WebRequest https://github.com/rayanepy3/mcp-oxygene/archive/refs/heads/main.zip -OutFile $zip
+Expand-Archive $zip -DestinationPath "$env:TEMP\mcp-oxygene" -Force
+Copy-Item "$env:TEMP\mcp-oxygene\mcp-oxygene-main\*" "$HOME\Documents\oxygen-mcp" -Recurse -Force
+uv sync
+```
+puis relancer Claude Desktop.
 
 ## Réglages
 
@@ -134,6 +146,8 @@ puis redémarrer Claude Desktop.
 | `OXYGEN_QUOTE_VALIDITY_DAYS` | Validité si le dossier n'en définit pas | `10` |
 | `OXYGEN_REQUEST_TIMEOUT_MS` | Délai maximum d'un appel | `30000` |
 | `OXYGEN_CA_CERT_PATH` | Certificat racine à approuver en plus de Windows | vide |
+| `OXYGEN_PDF_DIR` | Dossier où enregistrer les PDF exportés | `Documents\Oxygene PDF` |
+| `OXYGEN_QUOTE_PDF_TEMPLATE` | Modèle d'impression utilisé par défaut pour les devis (voir `list_print_templates`) | vide |
 | `OXYGEN_MCP_WRITE_ENABLED` | Autorise `create_quote` | `false` |
 | `OXYGEN_MCP_KEEP_SESSION` | Garde la session Oxygène ouverte entre deux demandes | `false` |
 | `OXYGEN_ALLOW_INSECURE_HTTP` | Accepte une adresse `http://` (mot de passe en clair) | `false` |
