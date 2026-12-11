@@ -14,12 +14,17 @@ WSDL = f"""<?xml version="1.0"?>
 <wsdl:definitions targetNamespace="{NS}" xmlns:wsdl="http://schemas.xmlsoap.org/wsdl/" xmlns:s="http://www.w3.org/2001/XMLSchema">
 <wsdl:types><s:schema>
 <s:element name="GetArticleTexte"><s:complexType><s:sequence><s:element name="IDENT" type="s:string"/></s:sequence></s:complexType></s:element>
+<s:element name="GetClient"><s:complexType><s:sequence><s:element name="IDENT" type="s:string"/></s:sequence></s:complexType></s:element>
+<s:element name="SetTable"><s:complexType><s:sequence><s:element name="data" type="s:string"/></s:sequence></s:complexType></s:element>
+<s:element name="ListeEtats"><s:complexType><s:sequence><s:element name="table" type="s:string"/><s:element name="mode" type="s:string"/></s:sequence></s:complexType></s:element>
 </s:schema></wsdl:types>
 <wsdl:portType>
 <wsdl:operation name="SetClient"><wsdl:documentation>Crée ou modifie un client</wsdl:documentation></wsdl:operation>
 <wsdl:operation name="Login"/><wsdl:operation name="LogoutImmediate"/><wsdl:operation name="GetTable"/>
 <wsdl:operation name="GetPieceInfos"/><wsdl:operation name="GetTauxTVA"/><wsdl:operation name="GetParametresDossier"/>
 <wsdl:operation name="GetArticleTexte"/><wsdl:operation name="SetDevis"/>
+<wsdl:operation name="GetClient"/><wsdl:operation name="SetTable"/><wsdl:operation name="ListeEtats"/>
+<wsdl:operation name="ImprimerPdfBegin"/><wsdl:operation name="ImprimerPdfEnd"/>
 </wsdl:portType></wsdl:definitions>"""
 
 CLIENTS = [
@@ -61,6 +66,7 @@ class FakeOxygen:
         self.calls: list[str] = []
         self.set_devis_payloads: list[str] = []
         self.logged_in = False
+        self.pdf_polls = 0
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
@@ -101,6 +107,19 @@ class FakeOxygen:
         if op == "SetDevis":
             self.set_devis_payloads.append(param("value"))
             return httpx.Response(200, text=_result(op, "<NewDataSet><GCPEDEV><IDENT>D99</IDENT><NUMERO_DOC>DE26000500</NUMERO_DOC></GCPEDEV></NewDataSet>"))
+        if op == "GetClient":
+            return httpx.Response(200, text=_result(op, '<NewDataSet><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>'
+                                                        "<GCPCLI><IDENT>C1</IDENT><CODE>MAIRIEX</CODE><GCPADR><VILLE>Strasbourg</VILLE></GCPADR></GCPCLI></NewDataSet>"))
+        if op == "ListeEtats":
+            return httpx.Response(200, text=_result(op, "<NewDataSet><ETATS><NOM>Devis standard</NOM><FICHIER>devis.rpt</FICHIER></ETATS></NewDataSet>"))
+        if op == "ImprimerPdfBegin":
+            self.pdf_request = (param("table"), param("pathetat"), param("IDENT"))
+            return httpx.Response(200, text=_result(op, "TOKEN42"))
+        if op == "ImprimerPdfEnd":
+            self.pdf_polls += 1
+            import base64
+            body_text = "EN_COURS" if self.pdf_polls < 2 else base64.b64encode(b"%PDF-1.4 faux pdf").decode()
+            return httpx.Response(200, text=_result(op, body_text))
         if op == "GetPieceInfos" and param("IDENT") == "D1":
             rows = [
                 ("GCPEDEV", {"IDENT": "D1", "NUMERO_DOC": "DE26000400", "DESIG": "Wi-Fi salle des fêtes",

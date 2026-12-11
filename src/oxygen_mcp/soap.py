@@ -235,3 +235,48 @@ def parse_number(value: str | None) -> float | None:
         return float(value.replace(",", "."))
     except ValueError:
         return None
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].split(":")[-1]
+
+
+def _element_to_record(element) -> dict:
+    record: dict = {}
+    for child in element:
+        name = _local(child.tag)
+        if len(child):
+            record.setdefault(name, []).append(_element_to_record(child))
+        else:
+            record[name] = (child.text or "").strip()
+    return record
+
+
+def xml_to_records(xml: str) -> dict | str:
+    """Résultat XML Oxygène -> {table: [enregistrements]} (enregistrements imbriqués conservés).
+
+    Le schéma XSD éventuel est ignoré. Si le résultat n'est pas du XML (texte, jeton, code), il est renvoyé tel quel.
+    """
+    import xml.etree.ElementTree as ET
+
+    text = (xml or "").strip()
+    if not text.startswith("<"):
+        return text
+    try:
+        root = ET.fromstring(re.sub(r"^<\?xml[^>]*\?>", "", text).strip())
+    except ET.ParseError:
+        return text
+    container = root
+    for element in root.iter():
+        if _local(element.tag) == "NewDataSet":
+            container = element
+            break
+    if not len(container):
+        return {_local(container.tag): (container.text or "").strip()}
+    tables: dict[str, list] = {}
+    for child in container:
+        name = _local(child.tag)
+        if name == "schema":
+            continue
+        tables.setdefault(name, []).append(_element_to_record(child) if len(child) else (child.text or "").strip())
+    return tables

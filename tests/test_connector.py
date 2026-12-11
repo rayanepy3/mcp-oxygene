@@ -148,7 +148,7 @@ def test_designation_override_and_section_titles():
 
 def test_list_operations_and_test_connection():
     server = _server(FakeOxygen())
-    result = call(server, "list_oxygen_operations", search="client")
+    result = call(server, "list_oxygen_operations", search="setclient")
     assert result["nombre"] == 1 and result["operations"][0]["operation"] == "SetClient"
     assert result["operations"][0]["description"] == "Crée ou modifie un client"
     assert "SetDevis" in call(server, "oxygen_test_connection")["operations"]
@@ -209,3 +209,28 @@ def test_read_oxygen_table_is_read_only_and_bounded():
     assert "invalide" in call(server, "read_oxygen_table", table="GCPEFAC; DROP")["erreur"]
     assert "erreur" in call(server, "read_oxygen_table", table="INCONNUE")
     assert "SetDevis" not in fake.calls
+
+
+def test_oxygen_read_only_allows_read_operations():
+    fake = FakeOxygen()
+    server = _server(fake)
+    result = call(server, "oxygen_read", operation="GetClient", parameters={"IDENT": "C1"})
+    assert result == {"GCPCLI": [{"IDENT": "C1", "CODE": "MAIRIEX", "GCPADR": [{"VILLE": "Strasbourg"}]}]}
+    assert "lecture autorisée" in call(server, "oxygen_read", operation="SetTable", parameters={"data": "x"})["erreur"]
+    assert "Paramètres inconnus" in call(server, "oxygen_read", operation="GetClient", parameters={"X": "1"})["erreur"]
+    assert "n'existe pas" in call(server, "oxygen_read", operation="GetInconnu")["erreur"]
+    assert "SetTable" not in fake.calls
+
+
+def test_export_quote_pdf(tmp_path, monkeypatch):
+    from oxygen_mcp import client as client_module
+
+    monkeypatch.setattr(client_module, "PDF_POLL_SECONDS", 0)
+    fake = FakeOxygen()
+    server = _server(fake, pdf_dir=str(tmp_path))
+    choice = call(server, "export_quote_pdf", numero="DE26000400")
+    assert choice["modeles"]["ETATS"][0]["FICHIER"] == "devis.rpt" and not list(tmp_path.iterdir())
+    done = call(server, "export_quote_pdf", numero="DE26000400", template="devis.rpt")
+    assert done["taille_octets"] > 0 and open(done["pdf"], "rb").read().startswith(b"%PDF")
+    assert fake.pdf_request == ("GCPEDEV", "devis.rpt", "D1") and fake.pdf_polls == 2
+    assert "Wi-Fi" not in done["pdf"] and "DE26000400" in done["pdf"]
