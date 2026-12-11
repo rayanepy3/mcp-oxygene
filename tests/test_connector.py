@@ -89,7 +89,8 @@ def test_get_quote_and_list():
     first = listed if isinstance(listed, dict) else listed[0]
     assert first["numero"] == "DE26000400" and first["total_ht"] == 1234.5
     quote = call(server, "get_quote", numero="DE26000400")
-    assert quote["lignes"][0]["code_article"] == "AP-WIFI6"
+    article = next(l for l in quote["lignes"] if l["type"] == "article")
+    assert article["code_article"] == "AP-WIFI6" and article["remise_pct"] == 10
 
 
 @pytest.mark.parametrize("text", ["court", "x" * 130, "mot " * 60, "ligne 1\nligne 2\nligne 3"])
@@ -143,3 +144,68 @@ def test_designation_override_and_section_titles():
     xml = fake.set_devis_payloads[0]
     assert "<DESIG>PARE-FEU NETGATE 4200 MAX - PFSENSE PLUS\n4 ports 2,5 GbE</DESIG>" in xml
     assert xml.index("1 - SÉCURITÉ") < xml.index("PARE-FEU NETGATE")
+
+
+def test_list_operations_and_test_connection():
+    server = _server(FakeOxygen())
+    result = call(server, "list_oxygen_operations", search="client")
+    assert result["nombre"] == 1 and result["operations"][0]["operation"] == "SetClient"
+    assert result["operations"][0]["description"] == "Crée ou modifie un client"
+    assert "SetDevis" in call(server, "oxygen_test_connection")["operations"]
+
+
+def test_discount_in_preview_and_xml():
+    fake = FakeOxygen()
+    server = _server(fake)
+    preview = call(server, "preview_quote", client_code="MAIRIEX", title="Remise", lines=[
+        {"article_code": "INST-H", "quantity": 2, "unit_price_ht": 100, "discount_pct": 15, "designation": "Pose"},
+    ])
+    assert preview["total_ht"] == 170 and preview["lignes"][0]["remise_pct"] == 15
+    call(server, "create_quote", preview_id=preview["preview_id"], confirm=True)
+    xml = fake.set_devis_payloads[0]
+    assert "<TAUX_REMISE>15.00</TAUX_REMISE>" in xml and "<HT>170.00</HT>" in xml
+    with pytest.raises(Exception):
+        call(server, "preview_quote", client_code="MAIRIEX", title="x", lines=[
+            {"article_code": "INST-H", "quantity": 1, "discount_pct": 120}])
+
+
+def test_create_reports_gap_with_oxygen_totals():
+    fake = FakeOxygen()
+    server = _server(fake)
+    preview = call(server, "preview_quote", client_code="MAIRIEX", title="Écart", lines=[
+        {"article_code": "INST-H", "quantity": 1, "designation": "Pose"}])
+    created = call(server, "create_quote", preview_id=preview["preview_id"], confirm=True)
+    # le faux Oxygène relit toujours 509,80 HT : l'écart avec l'aperçu (65 HT) doit être signalé
+    assert created["controle_oxygene"]["ecarts_avec_l_apercu"]["total_ht"] == {"apercu": 65.0, "oxygene": 509.8}
+
+
+def test_quote_as_template_round_trip():
+    fake = FakeOxygen()
+    server = _server(fake)
+    template = call(server, "quote_as_template", numero="DE26000400")
+    assert template["client_code"] == "MAIRIEX" and template["title"] == "Wi-Fi salle des fêtes"
+    first, second = template["lines"]
+    assert first["comments_before"] == ["1 - MATÉRIEL"] and first["comments_after"] == ["Garantie 2 ans"]
+    assert first["designation"] == "Borne Wi-Fi 6 Ubiquiti U6-Pro" and first["description"] == "PoE, plafond"
+    assert first["unit_price_ht"] == 175 and first["discount_pct"] == 10 and first["supplier_reference"] == "U6-PRO"
+    assert second["article_code"] == "INST-H" and second["quantity"] == 6
+
+    # duplication pour un autre client, avec une quantité changée
+    second["quantity"] = 8
+    preview = call(server, "preview_quote", client_code="BOULANG", title="Copie", lines=template["lines"])
+    assert preview["total_ht"] == round(4 * 175 * 0.9 + 8 * 65, 2)
+    textes = [l["texte"] for l in preview["lignes"]]
+    assert textes[0] == "1 - MATÉRIEL" and textes[1] == "Borne Wi-Fi 6 Ubiquiti U6-Pro\nPoE, plafond"
+    assert textes[2] == "Garantie 2 ans"
+    assert not fake.set_devis_payloads
+
+
+def test_read_oxygen_table_is_read_only_and_bounded():
+    fake = FakeOxygen()
+    server = _server(fake)
+    result = call(server, "read_oxygen_table", table="GCPEFAC", filter="GCPCLI_CODE='MAIRIEX'", fields=["NUMERO_DOC", "HT"])
+    assert result["lignes"] == [{"NUMERO_DOC": "FA26000100", "HT": "800,00"}]
+    assert "refusé" in call(server, "read_oxygen_table", table="GCPEFAC", filter="1=1; DELETE FROM GCPEFAC")["erreur"]
+    assert "invalide" in call(server, "read_oxygen_table", table="GCPEFAC; DROP")["erreur"]
+    assert "erreur" in call(server, "read_oxygen_table", table="INCONNUE")
+    assert "SetDevis" not in fake.calls

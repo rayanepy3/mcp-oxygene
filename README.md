@@ -8,24 +8,35 @@ de préparer des devis complets à partir d'un besoin client.
 
 | Outil | Ce que Claude peut faire |
 |---|---|
-| `oxygen_test_connection` | Vérifier que la connexion au webservice Oxygène fonctionne |
+| `oxygen_test_connection` | Vérifier que la connexion au webservice Oxygène fonctionne, et lister les noms de ses opérations |
+| `list_oxygen_operations` | Lister les opérations proposées par le webservice Oxygène du serveur, avec leurs paramètres (filtrable par mot) |
+| `read_oxygen_table` | Lire une table Oxygène en **lecture seule** (commandes, factures, livraisons, stock, historique d'un client…), avec filtre, choix des colonnes et 200 lignes au plus |
 | `search_clients` | Chercher un client par nom, code client, SIRET ou ville (accents et majuscules ignorés, plusieurs mots possibles) |
 | `get_client` | Afficher la fiche d'un client (coordonnées, adresse, SIRET, mode de règlement) et ses 10 derniers devis |
 | `search_articles` | Chercher des articles dans le catalogue par code ou désignation, avec leur prix HT |
 | `get_article` | Afficher le détail d'un article : prix HT, taux de TVA, texte descriptif long |
 | `list_quotes` | Lister les devis, du plus récent au plus ancien, filtrés par client, par mots-clés ou par date |
 | `get_quote` | Ouvrir un devis par son numéro : entête, chaque ligne (article, texte, quantité, prix) et totaux |
+| `quote_as_template` | Reprendre un devis existant (client, objet, lignes, prix, remises, textes) pour le dupliquer, le corriger ou s'en servir de modèle |
 | `search_quote_lines` | Retrouver dans les devis passés comment un produit ou une prestation a déjà été chiffré |
-| `preview_quote` | Préparer un devis complet pour un client : articles, quantités, prix, textes, TVA, totaux HT / TTC et date de validité. C'est un aperçu à valider : rien n'est encore enregistré dans Oxygène |
-| `create_quote` | Enregistrer dans Oxygène le devis d'un aperçu validé, et renvoyer son numéro |
+| `preview_quote` | Préparer un devis complet pour un client : articles, quantités, prix, remises par ligne, textes, TVA, totaux HT / TTC et date de validité. C'est un aperçu à valider : rien n'est encore enregistré dans Oxygène |
+| `create_quote` | Enregistrer dans Oxygène le devis d'un aperçu validé, renvoyer son numéro et signaler tout écart entre les totaux d'Oxygène et ceux de l'aperçu |
 
 Exemple de demande : « La mairie de X veut 4 bornes Wi-Fi et l'installation : prépare-moi un devis en
 t'inspirant de nos devis Wi-Fi précédents. » Claude cherche le client, regarde les devis similaires, choisit
 les articles du catalogue, présente l'aperçu, puis crée le devis dans Oxygène après validation.
 
+Autres exemples :
+- « Reprends le devis DE26000400 pour la boulangerie Muller, avec 6 bornes au lieu de 4 et 10 % de remise. »
+  Claude reprend le devis (`quote_as_template`), applique les changements, présente l'aperçu puis crée un
+  **nouveau** devis après validation. Le devis d'origine n'est jamais modifié.
+- « Qu'est-ce que la mairie de X nous a déjà acheté cette année ? » (lecture des factures avec `read_oxygen_table`).
+
 ### Sécurités
 - `create_quote` est le **seul** outil qui modifie Oxygène. Il est désactivé tant que
   `OXYGEN_MCP_WRITE_ENABLED=true` n'est pas dans le `.env`.
+- `read_oxygen_table` ne fait que lire : les noms de table sont contrôlés et les filtres contenant `;`, `--`
+  ou une commande SQL (`DELETE`, `UPDATE`, `INSERT`, `DROP`…) sont refusés.
 - Il exige un aperçu préalable (`preview_quote`) validé par l'utilisateur ; un aperçu ne sert qu'une fois (pas de doublon).
 - Les textes trop longs pour une ligne Oxygène (2 lignes de 48 caractères) sont répartis en lignes commentaire, sans rien perdre.
 - La session Oxygène est fermée après chaque demande : aucune licence n'est occupée en permanence.

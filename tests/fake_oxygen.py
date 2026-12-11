@@ -16,6 +16,7 @@ WSDL = f"""<?xml version="1.0"?>
 <s:element name="GetArticleTexte"><s:complexType><s:sequence><s:element name="IDENT" type="s:string"/></s:sequence></s:complexType></s:element>
 </s:schema></wsdl:types>
 <wsdl:portType>
+<wsdl:operation name="SetClient"><wsdl:documentation>Crée ou modifie un client</wsdl:documentation></wsdl:operation>
 <wsdl:operation name="Login"/><wsdl:operation name="LogoutImmediate"/><wsdl:operation name="GetTable"/>
 <wsdl:operation name="GetPieceInfos"/><wsdl:operation name="GetTauxTVA"/><wsdl:operation name="GetParametresDossier"/>
 <wsdl:operation name="GetArticleTexte"/><wsdl:operation name="SetDevis"/>
@@ -34,6 +35,11 @@ ARTICLES = [
 QUOTES = [
     {"IDENT": "D1", "NUMERO_DOC": "DE26000400", "DESIG": "Wi-Fi salle des fêtes", "DATE_CREATION": "2026-11-02T00:00:00+01:00",
      "GCPCLI_CODE": "MAIRIEX", "GCPCLI_DESIG": "Mairie de Xénia", "HT": "1234,50", "TTC": "1481,40", "VALIDEE": "0"},
+]
+
+INVOICES = [
+    {"IDENT": "F1", "NUMERO_DOC": "FA26000100", "GCPCLI_CODE": "MAIRIEX", "HT": "800,00", "DATE_CREATION": "2026-10-01"},
+    {"IDENT": "F2", "NUMERO_DOC": "FA26000101", "GCPCLI_CODE": "BOULANG", "HT": "120,00", "DATE_CREATION": "2026-10-03"},
 ]
 
 
@@ -77,7 +83,10 @@ class FakeOxygen:
             return httpx.Response(200, text=_result(op, "<Result>E_NOTIDENTIFIED</Result>"))
         if op == "GetTable":
             table, flt = param("table"), param("filter")
-            source = {"GCPCLI": CLIENTS, "GCPARTIC": ARTICLES, "GCPEDEV": QUOTES, "GCPLDEV": []}[table]
+            if table not in {"GCPCLI", "GCPARTIC", "GCPEDEV", "GCPLDEV", "GCPEFAC"}:
+                return httpx.Response(500, text="<soap:Envelope><soap:Body><soap:Fault><faultcode>soap:Server</faultcode>"
+                                                "<faultstring>Table inconnue</faultstring></soap:Fault></soap:Body></soap:Envelope>")
+            source = {"GCPCLI": CLIENTS, "GCPARTIC": ARTICLES, "GCPEDEV": QUOTES, "GCPLDEV": [], "GCPEFAC": INVOICES}[table]
             m = re.match(r"(\w+)='(.*)'$", flt)
             rows = [r for r in source if r.get(m.group(1)) == m.group(2)] if m else source
             return httpx.Response(200, text=_result(op, "<NewDataSet>" + "".join(_xml_row(table, r) for r in rows) + "</NewDataSet>"))
@@ -92,6 +101,18 @@ class FakeOxygen:
         if op == "SetDevis":
             self.set_devis_payloads.append(param("value"))
             return httpx.Response(200, text=_result(op, "<NewDataSet><GCPEDEV><IDENT>D99</IDENT><NUMERO_DOC>DE26000500</NUMERO_DOC></GCPEDEV></NewDataSet>"))
+        if op == "GetPieceInfos" and param("IDENT") == "D1":
+            rows = [
+                ("GCPEDEV", {"IDENT": "D1", "NUMERO_DOC": "DE26000400", "DESIG": "Wi-Fi salle des fêtes",
+                             "GCPCLI_CODE": "MAIRIEX", "HT": "1234,50"}),
+                ("GCPLDEV", {"NUMERO": "1", "GCPARTIC_CODE": "", "DESIG": "1 - MATÉRIEL"}),
+                ("GCPLDEV", {"NUMERO": "2", "GCPARTIC_CODE": "AP-WIFI6", "DESIG": "Borne Wi-Fi 6 Ubiquiti U6-Pro\nPoE, plafond",
+                             "QTE": "4,00", "PUHT": "175,00", "TAUX_REMISE": "10,00", "HT": "630,00", "INFO1": "U6-PRO"}),
+                ("GCPLDEV", {"NUMERO": "3", "GCPARTIC_CODE": "", "DESIG": "Garantie 2 ans"}),
+                ("GCPLDEV", {"NUMERO": "4", "GCPARTIC_CODE": "INST-H", "DESIG": "Heure d'installation technicien",
+                             "QTE": "6,00", "PUHT": "65,00", "TAUX_REMISE": "0,00", "HT": "390,00"}),
+            ]
+            return httpx.Response(200, text=_result(op, "<NewDataSet>" + "".join(_xml_row(t, r) for t, r in rows) + "</NewDataSet>"))
         if op == "GetPieceInfos":
             return httpx.Response(200, text=_result(op, "<NewDataSet>" + _xml_row("GCPEDEV", {"IDENT": "D99", "NUMERO_DOC": "DE26000500", "HT": "509,80", "TVA": "101,96", "TTC": "611,76"})
                                                         + _xml_row("GCPLDEV", {"GCPARTIC_CODE": "AP-WIFI6", "DESIG": "x", "QTE": "2,00", "PUHT": "189,90", "HT": "379,80"}) + "</NewDataSet>"))
