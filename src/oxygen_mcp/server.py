@@ -611,9 +611,11 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
         return row
 
     def quote_state(row: Row) -> str:
-        if (row.get("GCPREFUS_IDENT") or "").strip():
+        # Constaté dans Oxygène : VALIDEE 0 = en cours, 1 = validé (accepté), 2 = refusé (avec GCPREFUS_IDENT).
+        validee = (row.get("VALIDEE") or "0").strip()
+        if (row.get("GCPREFUS_IDENT") or "").strip() or validee == "2":
             return "refusé"
-        if (row.get("VALIDEE") or "0").strip() not in {"", "0"}:
+        if validee not in {"", "0"}:
             return "validé"
         return "en cours"
 
@@ -828,9 +830,15 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                         "motifs": [{"code": m.get("CODE"), "libelle": m.get("DESIG")} for m in motifs]}
 
             def execute():
-                client.write("RefuseDevis", {"IDENT": row["IDENT"], "IDENT_REFUS": motif["IDENT"]}, invalidate=("GCPEDEV",))
+                response = client.write("RefuseDevis", {"IDENT": row["IDENT"], "IDENT_REFUS": motif["IDENT"]},
+                                        invalidate=("GCPEDEV",))
                 after = find_quote(numero)
-                return {"refuse": True, "numero": numero, "etat_dans_oxygene": quote_state(after), "motif": motif.get("DESIG")}
+                result = {"refuse": quote_state(after) == "refusé", "numero": numero,
+                          "etat_dans_oxygene": quote_state(after), "motif": motif.get("DESIG")}
+                if not result["refuse"]:
+                    result["reponse_oxygene"] = xml_to_records(response)
+                    result["a_faire"] = "Oxygène n'a pas passé le devis en refusé : le dire à l'utilisateur."
+                return result
 
             return store_action({
                 "action": "Refuser le devis",
@@ -852,9 +860,14 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 return {"erreur": f"Le devis {numero} est déjà {state}."}
 
             def execute():
-                client.write("ValideDocument", {"IDENT": row["IDENT"], "table": "GCPEDEV"}, invalidate=("GCPEDEV",))
+                response = client.write("ValideDocument", {"IDENT": row["IDENT"], "table": "GCPEDEV"},
+                                        invalidate=("GCPEDEV",))
                 after = find_quote(numero)
-                return {"valide": quote_state(after) == "validé", "numero": numero, "etat_dans_oxygene": quote_state(after)}
+                result = {"valide": quote_state(after) == "validé", "numero": numero, "etat_dans_oxygene": quote_state(after)}
+                if not result["valide"]:
+                    result["reponse_oxygene"] = xml_to_records(response)
+                    result["a_faire"] = "Oxygène n'a pas validé le devis : le dire à l'utilisateur."
+                return result
 
             return store_action({
                 "action": "Valider définitivement le devis (accepté)",
@@ -890,8 +903,14 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                     "tablesrc": "GCPEDEV", "tabledest": dest, "IDENT": row["IDENT"],
                     "date": to_oxygen_datetime(day), "ctrlstock": 0,
                 }, invalidate=("GCPEDEV",))
-                created = [r for r in client.get_table(dest, f"GCPCLI_CODE={filter_literal(row.get('GCPCLI_CODE', ''))}")
-                           if r.get("IDENT") not in before]
+                # Oxygène renvoie <RESULTAT><LIB>OK</LIB><IDENT>…</IDENT> : on relit la pièce créée par cet IDENT.
+                created = []
+                for new_ident in find_values(xml_to_records(response), "IDENT"):
+                    if new_ident != row["IDENT"]:
+                        created += client.get_table(dest, f"IDENT={filter_literal(new_ident)}")
+                if not created:
+                    created = [r for r in client.get_table(dest, f"GCPCLI_CODE={filter_literal(row.get('GCPCLI_CODE', ''))}")
+                               if r.get("IDENT") not in before]
                 result: dict[str, Any] = {"transforme": True, "devis": numero, "en": key}
                 if created:
                     result["piece_creee"] = [{"numero": r.get("NUMERO_DOC"), "ident": r.get("IDENT"),
