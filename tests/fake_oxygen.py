@@ -140,7 +140,10 @@ class FakeOxygen:
             self.writes.append((op, body))
             quote = next(q for q in self.tables["GCPEDEV"] if q["IDENT"] == param("IDENT"))
             if op == "RefuseDevis":
+                if getattr(self, "ignore_refusal", False):
+                    return httpx.Response(200, text=_result(op, "<NewDataSet><WEBS_REFU><RESULTAT><LIB>OK</LIB><MSG>rien fait</MSG></RESULTAT></WEBS_REFU></NewDataSet>"))
                 quote["GCPREFUS_IDENT"] = param("IDENT_REFUS")
+                quote["VALIDEE"] = "2"
             elif op == "ValideDocument":
                 quote["VALIDEE"] = "1"
             else:

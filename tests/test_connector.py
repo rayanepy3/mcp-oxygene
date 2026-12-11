@@ -392,3 +392,12 @@ def test_creation_xml_unchanged_by_default():
     preview = call(server, "preview_quote", client_code="MAIRIEX", title="x", lines=[{"article_code": "INST-H", "quantity": 1, "designation": "Pose"}])
     call(server, "create_quote", preview_id=preview["preview_id"], confirm=True)
     assert "<GCPLDEV><GCPARTIC_IDENT>" in fake.set_devis_payloads[0] and "<PRIX>" not in fake.set_devis_payloads[0]
+
+
+def test_refusal_reported_as_failed_when_oxygen_does_nothing():
+    fake = FakeOxygen()
+    fake.ignore_refusal = True
+    server = _server(fake)
+    action = call(server, "prepare_quote_refusal", numero="DE26000400", motif_code="PRIX")
+    done = call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
+    assert done["refuse"] is False and done["reponse_oxygene"]["WEBS_REFU"][0]["RESULTAT"][0]["MSG"] == "rien fait"
