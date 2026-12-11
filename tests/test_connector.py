@@ -334,6 +334,9 @@ def test_actions_blocked_when_write_disabled():
 
 def test_client_creation_and_update(tmp_path):
     fake = FakeOxygen()
+    fake.live_clients = True
+    # adresse de banque avec le même COMPOSANT_IDENT que le futur client : ne doit pas être prise
+    fake.tables["GCPADR"].append({"IDENT": "BANK", "COMPOSANT": "GCPBANQ", "COMPOSANT_IDENT": "N3"})
     server = _server_with_dirs(fake, tmp_path)
     assert "existe déjà" in call(server, "prepare_client_creation", code="MAIRIEX", name="x", family_code="ADM",
                                  address="a", postal_code="1", city="c")["erreur"]
@@ -343,8 +346,9 @@ def test_client_creation_and_update(tmp_path):
     done = call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
     assert done["cree"] and "attention" not in done and len(done["etapes"]) == 3
     created = next(c for c in fake.tables["GCPCLI"] if c["CODE"] == "BAINSMUNI")
-    address = next(a for a in fake.tables["GCPADR"] if a["COMPOSANT_IDENT"] == created["IDENT"])
+    address = next(a for a in fake.tables["GCPADR"] if a["COMPOSANT_IDENT"] == created["IDENT"] and a["COMPOSANT"] == "GCPCLI")
     assert created["GCPADRF_IDENT"] == address["IDENT"] and address["VILLE"] == "STRASBOURG"
+    assert done["etapes"][2].endswith("vérifié")
 
     update = call(server, "prepare_client_update", code="MAIRIEX", client_fields={"DESIG": "Mairie de Xénia-les-Bains"},
                   address_fields={"CP": "67100"})
