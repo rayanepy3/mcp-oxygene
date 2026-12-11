@@ -837,7 +837,11 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                           "etat_dans_oxygene": quote_state(after), "motif": motif.get("DESIG")}
                 if not result["refuse"]:
                     result["reponse_oxygene"] = xml_to_records(response)
-                    result["a_faire"] = "Oxygène n'a pas passé le devis en refusé : le dire à l'utilisateur."
+                    result["a_faire"] = (
+                        "Oxygène a accepté la demande mais la relecture montre encore l'ancien état. Constaté le "
+                        "11/12/2026 : le refus apparaissait quelques minutes plus tard. Dire à l'utilisateur de vérifier "
+                        "dans Oxygène ; ne pas relancer (prepare_quote_refusal dira « déjà refusé » une fois visible)."
+                    )
                 return result
 
             return store_action({
@@ -866,7 +870,10 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 result = {"valide": quote_state(after) == "validé", "numero": numero, "etat_dans_oxygene": quote_state(after)}
                 if not result["valide"]:
                     result["reponse_oxygene"] = xml_to_records(response)
-                    result["a_faire"] = "Oxygène n'a pas validé le devis : le dire à l'utilisateur."
+                    result["a_faire"] = (
+                        "La relecture montre encore l'ancien état : dire à l'utilisateur de vérifier dans Oxygène "
+                        "dans quelques minutes, sans relancer la validation."
+                    )
                 return result
 
             return store_action({
