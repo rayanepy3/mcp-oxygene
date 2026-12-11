@@ -35,6 +35,7 @@ from oxygen_mcp.soap import (
     check_table_name,
     filter_literal,
     find_values,
+    first_row,
     parse_number,
     record_xml,
     xml_to_records,
@@ -605,10 +606,32 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
         return str(path)
 
     def find_quote(numero: str) -> Row:
+        """Entête du devis lue en direct (GetPieceInfos). Constaté : GetTable peut renvoyer un état périmé
+        pendant plusieurs minutes après une écriture, GetPieceInfos / GetClient non."""
         row = client.find_one("GCPEDEV", "NUMERO_DOC", numero)
         if not row:
             raise ValueError(f"Aucun devis Oxygène avec le numéro {numero}.")
-        return row
+        try:
+            header, _ = parse_piece(client.get_piece(row["IDENT"]))
+            return {**row, **header}
+        except Exception:
+            return row
+
+    def live_client(ident: str) -> Row:
+        try:
+            data = client.read_operation("GetClient", {"IDENT": ident})
+        except Exception:
+            return {}
+        rows = data.get("WEBS_CLI") if isinstance(data, dict) else None
+        return rows[0] if rows and isinstance(rows[0], dict) else {}
+
+    def live_address(ident: str) -> Row:
+        try:
+            data = client.read_operation("GetAdresse", {"IDENT": ident})
+        except Exception:
+            return {}
+        rows = data.get("WEBS_ADR") if isinstance(data, dict) else None
+        return rows[0] if rows and isinstance(rows[0], dict) else {}
 
     def quote_state(row: Row) -> str:
         # Constaté dans Oxygène : VALIDEE 0 = en cours, 1 = validé (accepté), 2 = refusé (avec GCPREFUS_IDENT).
@@ -837,7 +860,11 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                           "etat_dans_oxygene": quote_state(after), "motif": motif.get("DESIG")}
                 if not result["refuse"]:
                     result["reponse_oxygene"] = xml_to_records(response)
-                    result["a_faire"] = "Oxygène n'a pas passé le devis en refusé : le dire à l'utilisateur."
+                    result["a_faire"] = (
+                        "Oxygène a accepté la demande mais la relecture montre encore l'ancien état. Constaté le "
+                        "11/12/2026 : le refus apparaissait quelques minutes plus tard. Dire à l'utilisateur de vérifier "
+                        "dans Oxygène ; ne pas relancer (prepare_quote_refusal dira « déjà refusé » une fois visible)."
+                    )
                 return result
 
             return store_action({
@@ -866,7 +893,10 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 result = {"valide": quote_state(after) == "validé", "numero": numero, "etat_dans_oxygene": quote_state(after)}
                 if not result["valide"]:
                     result["reponse_oxygene"] = xml_to_records(response)
-                    result["a_faire"] = "Oxygène n'a pas validé le devis : le dire à l'utilisateur."
+                    result["a_faire"] = (
+                        "La relecture montre encore l'ancien état : dire à l'utilisateur de vérifier dans Oxygène "
+                        "dans quelques minutes, sans relancer la validation."
+                    )
                 return result
 
             return store_action({
@@ -907,7 +937,11 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 created = []
                 for new_ident in find_values(xml_to_records(response), "IDENT"):
                     if new_ident != row["IDENT"]:
-                        created += client.get_table(dest, f"IDENT={filter_literal(new_ident)}")
+                        try:
+                            piece = first_row(client._read("GetPieceInfos", {"table": dest, "IDENT": new_ident}), dest)
+                        except Exception:
+                            piece = None
+                        created += [piece] if piece else client.get_table(dest, f"IDENT={filter_literal(new_ident)}")
                 if not created:
                     created = [r for r in client.get_table(dest, f"GCPCLI_CODE={filter_literal(row.get('GCPCLI_CODE', ''))}")
                                if r.get("IDENT") not in before]
@@ -958,11 +992,16 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
             row = client.find_one("GCPCLI", "CODE", code)
             if not row:
                 return {"erreur": f"Aucun client Oxygène avec le code {code}."}
+            # Base de l'écriture = état réel (GetClient) : GetTable peut être périmé et écraserait un
+            # changement récent en renvoyant toute la fiche.
+            row = {**row, **live_client(row["IDENT"])}
             cli_changes = checked_changes(client_fields, row, "fiche client")
             address = None
             adr_changes: dict[str, str] = {}
             if address_fields:
                 address = client.find_one("GCPADR", "IDENT", row.get("GCPADRF_IDENT", ""))
+                if address:
+                    address = {**address, **live_address(address["IDENT"])}
                 if not address:
                     return {"erreur": "Adresse principale du client introuvable : impossible de la modifier."}
                 adr_changes = checked_changes(address_fields, address, "adresse")
@@ -979,8 +1018,9 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                     client.write("SetClient", {"value": record_xml("GCPCLI", {**row, **cli_changes})}, invalidate=("GCPCLI",))
                 if adr_changes and address:
                     client.write("SetAdresse", {"value": record_xml("GCPADR", {**address, **adr_changes})})
-                after = client.find_one("GCPCLI", "CODE", code) or {}
-                after_adr = client.find_one("GCPADR", "IDENT", row.get("GCPADRF_IDENT", "")) if adr_changes else None
+                after = live_client(row["IDENT"]) or client.find_one("GCPCLI", "CODE", code) or {}
+                after_adr = (live_address(row.get("GCPADRF_IDENT", ""))
+                             or client.find_one("GCPADR", "IDENT", row.get("GCPADRF_IDENT", ""))) if adr_changes else None
                 not_applied = [k for k, v in cli_changes.items() if after.get(k, "") != v]
                 not_applied += [k for k, v in adr_changes.items() if after_adr is not None and after_adr.get(k, "") != v]
                 result = {"modifie": True, "client": code, "sauvegarde_avant": saved}
@@ -1011,7 +1051,8 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
         """Prépare la création d'une fiche client (prospect) dans Oxygène, sans rien écrire.
 
         family_code : famille client (table GCPFCLT : ADM, SOCIETE, PART, ECOLE, ASSO, PARTENAI, SANTE…).
-        payment_mode_ident : mode de règlement (table GCPREGM) ; vide = le plus utilisé par les clients existants.
+        payment_mode_ident : régime fiscal / TVA (table GCPREGM : 1 ASSUJ assujetti, 2 UE, 3 HORS_UE, 4 EXO) ;
+        vide = le plus utilisé par les clients existants. (Nom historique du paramètre : ce n'est pas le mode de règlement.)
         extra_address_fields : autres champs de l'adresse (table GCPADR), ex. téléphone ou e-mail.
         """
         def action():
@@ -1037,8 +1078,8 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 best = max(counts, key=counts.get) if counts else None
                 mode = next((m for m in modes if m.get("IDENT") == best), None)
             if not mode:
-                return {"erreur": "Mode de règlement introuvable.",
-                        "modes": [{"ident": m.get("IDENT"), "libelle": m.get("DESIG")} for m in modes]}
+                return {"erreur": "Régime fiscal introuvable.",
+                        "regimes": [{"ident": m.get("IDENT"), "libelle": m.get("DESIG")} for m in modes]}
             extra = checked_changes(extra_address_fields, {}, "adresse")
             cli_record = {
                 "IDENT": "", "CODE": code_clean, "DESIG": name.strip(), "SIRET": (siret or "").strip(),
@@ -1060,14 +1101,22 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 result: dict[str, Any] = {"cree": True, "client": code_clean, "ident": created["IDENT"], "etapes": steps}
                 try:
                     response = client.write("SetAdresse", {"value": record_xml("GCPADR", {**adr_record, "COMPOSANT_IDENT": created["IDENT"]})})
-                    addresses = client.get_table("GCPADR", f"COMPOSANT_IDENT={filter_literal(created['IDENT'])}")
-                    addr_ident = (addresses[-1].get("IDENT") if addresses else None) or next(iter(find_values(xml_to_records(response), "IDENT")), None)
+                    addr_ident = next(iter(find_values(xml_to_records(response), "IDENT")), None)
+                    if not addr_ident:
+                        # Attention : d'autres adresses (banque GCPBANQ…) peuvent avoir le même COMPOSANT_IDENT.
+                        addresses = [a for a in client.get_table("GCPADR", f"COMPOSANT_IDENT={filter_literal(created['IDENT'])}")
+                                     if (a.get("COMPOSANT") or "").strip() == "GCPCLI"]
+                        addr_ident = addresses[-1].get("IDENT") if addresses else None
                     if not addr_ident:
                         raise ValueError("adresse non retrouvée après SetAdresse")
                     steps.append(f"adresse créée (IDENT {addr_ident})")
                     client.write("SetClient", {"value": record_xml("GCPCLI", {**created, "GCPADRF_IDENT": addr_ident, "GCPADRL_IDENT": addr_ident})},
                                  invalidate=("GCPCLI",))
-                    steps.append("adresse rattachée à la fiche (facturation et livraison)")
+                    linked = live_client(created["IDENT"])
+                    if linked.get("GCPADRF_IDENT") == addr_ident:
+                        steps.append("adresse rattachée à la fiche (facturation et livraison), vérifié")
+                    else:
+                        result["attention"] = "Adresse envoyée mais pas encore visible sur la fiche : vérifier dans Oxygène."
                 except Exception as exc:
                     result["attention"] = (f"Fiche créée, mais l'adresse n'a pas pu être enregistrée ou rattachée ({exc}). "
                                            "La compléter dans Oxygène avant de faire un devis pour ce client.")
@@ -1077,7 +1126,7 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 "action": "Créer une fiche client",
                 "client": {"code": code_clean, "nom": name.strip(), "siret": siret or None,
                            "famille": f"{family.get('CODE')} - {family.get('DESIG')}",
-                           "mode_de_reglement": mode.get("DESIG") or mode.get("IDENT")},
+                           "regime_fiscal": mode.get("DESIG") or mode.get("IDENT")},
                 "adresse": {k: v for k, v in adr_record.items() if k in {"ADRESSE", "CP", "VILLE", "PAYS", *extra}},
             }, execute)
         return run(action)

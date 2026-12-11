@@ -44,7 +44,7 @@ def resolve_customer(row: Row) -> Customer:
         name for name, value in (
             ("IDENT", ident), ("CODE", code), ("DESIG", designation),
             ("GCPADRF_IDENT (adresse de facturation)", billing),
-            ("GCPREGM_IDENT (mode de règlement)", payment),
+            ("GCPREGM_IDENT (régime fiscal)", payment),
         ) if not value
     ]
     if missing:

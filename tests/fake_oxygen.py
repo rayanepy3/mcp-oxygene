@@ -15,6 +15,7 @@ WSDL = f"""<?xml version="1.0"?>
 <wsdl:types><s:schema>
 <s:element name="GetArticleTexte"><s:complexType><s:sequence><s:element name="IDENT" type="s:string"/></s:sequence></s:complexType></s:element>
 <s:element name="GetClient"><s:complexType><s:sequence><s:element name="IDENT" type="s:string"/></s:sequence></s:complexType></s:element>
+<s:element name="GetAdresse"><s:complexType><s:sequence><s:element name="IDENT" type="s:string"/></s:sequence></s:complexType></s:element>
 <s:element name="SetTable"><s:complexType><s:sequence><s:element name="data" type="s:string"/></s:sequence></s:complexType></s:element>
 <s:element name="ListeEtats"><s:complexType><s:sequence><s:element name="table" type="s:string"/><s:element name="mode" type="s:string"/></s:sequence></s:complexType></s:element>
 </s:schema></wsdl:types>
@@ -23,7 +24,7 @@ WSDL = f"""<?xml version="1.0"?>
 <wsdl:operation name="Login"/><wsdl:operation name="LogoutImmediate"/><wsdl:operation name="GetTable"/>
 <wsdl:operation name="GetPieceInfos"/><wsdl:operation name="GetTauxTVA"/><wsdl:operation name="GetParametresDossier"/>
 <wsdl:operation name="GetArticleTexte"/><wsdl:operation name="SetDevis"/>
-<wsdl:operation name="GetClient"/><wsdl:operation name="SetTable"/><wsdl:operation name="ListeEtats"/>
+<wsdl:operation name="GetClient"/><wsdl:operation name="GetAdresse"/><wsdl:operation name="SetTable"/><wsdl:operation name="ListeEtats"/>
 <wsdl:operation name="ImprimerPdfBegin"/><wsdl:operation name="ImprimerPdfEnd"/>
 <wsdl:operation name="SetClient"/><wsdl:operation name="SetAdresse"/><wsdl:operation name="RefuseDevis"/>
 <wsdl:operation name="ValideDocument"/><wsdl:operation name="TransformerDocument"/>
@@ -154,6 +155,15 @@ class FakeOxygen:
                 return httpx.Response(200, text=_result(op, "<NewDataSet><GCPEDEV><RESULTAT><LIB>OK</LIB>"
                                                             f"<IDENT>{new_ident}</IDENT><MSG>transformation ok</MSG></RESULTAT></GCPEDEV></NewDataSet>"))
             return httpx.Response(200, text=_result(op, "<Result>OK</Result>"))
+        if op == "GetClient" and getattr(self, "live_clients", False):
+            row = next((r for r in self.tables["GCPCLI"] if r["IDENT"] == param("IDENT")), {})
+            return httpx.Response(200, text=_result(op, "<NewDataSet>" + _xml_row("WEBS_CLI", row) + "</NewDataSet>"))
+        if op == "GetAdresse":
+            row = next((r for r in self.tables["GCPADR"] if r["IDENT"] == param("IDENT")), {})
+            return httpx.Response(200, text=_result(op, "<NewDataSet>" + _xml_row("WEBS_ADR", row) + "</NewDataSet>"))
+        if op == "GetPieceInfos" and param("table") in {"GCPECOM", "GCPEBL", "GCPEFAC"}:
+            row = next((r for r in self.tables[param("table")] if r["IDENT"] == param("IDENT")), None)
+            return httpx.Response(200, text=_result(op, "<NewDataSet>" + (_xml_row(param("table"), row) if row else "") + "</NewDataSet>"))
         if op == "GetClient":
             return httpx.Response(200, text=_result(op, '<NewDataSet><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"/>'
                                                         "<GCPCLI><IDENT>C1</IDENT><CODE>MAIRIEX</CODE><GCPADR><VILLE>Strasbourg</VILLE></GCPADR></GCPCLI></NewDataSet>"))
@@ -169,8 +179,9 @@ class FakeOxygen:
             return httpx.Response(200, text=_result(op, body_text))
         if op == "GetPieceInfos" and param("IDENT") == "D1":
             rows = [
-                ("GCPEDEV", {"IDENT": "D1", "NUMERO_DOC": "DE26000400", "DESIG": "Wi-Fi salle des fêtes",
-                             "GCPCLI_CODE": "MAIRIEX", "HT": "1234,50"}),
+                ("GCPEDEV", {"IDENT": "D1", "NUMERO_DOC": "DE26000400", "DESIG": self.tables["GCPEDEV"][0].get("DESIG", ""),
+                             "GCPCLI_CODE": "MAIRIEX", "HT": "1234,50", "VALIDEE": self.tables["GCPEDEV"][0].get("VALIDEE", "0"),
+                             "GCPREFUS_IDENT": self.tables["GCPEDEV"][0].get("GCPREFUS_IDENT", "")}),
                 ("GCPLDEV", {"NUMERO": "1", "GCPARTIC_CODE": "", "DESIG": "1 - MATÉRIEL"}),
                 ("GCPLDEV", {"NUMERO": "2", "GCPARTIC_CODE": "AP-WIFI6", "DESIG": "Borne Wi-Fi 6 Ubiquiti U6-Pro\nPoE, plafond",
                              "QTE": "4,00", "PUHT": "175,00", "TAUX_REMISE": "10,00", "HT": "630,00", "INFO1": "U6-PRO"}),

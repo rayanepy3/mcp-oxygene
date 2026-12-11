@@ -334,17 +334,21 @@ def test_actions_blocked_when_write_disabled():
 
 def test_client_creation_and_update(tmp_path):
     fake = FakeOxygen()
+    fake.live_clients = True
+    # adresse de banque avec le même COMPOSANT_IDENT que le futur client : ne doit pas être prise
+    fake.tables["GCPADR"].append({"IDENT": "BANK", "COMPOSANT": "GCPBANQ", "COMPOSANT_IDENT": "N3"})
     server = _server_with_dirs(fake, tmp_path)
     assert "existe déjà" in call(server, "prepare_client_creation", code="MAIRIEX", name="x", family_code="ADM",
                                  address="a", postal_code="1", city="c")["erreur"]
     action = call(server, "prepare_client_creation", code="bainsmuni", name="Bains Municipaux", family_code="adm",
                   address="10 Bd de la Victoire", postal_code="67000", city="Strasbourg", siret="84814574400027")
-    assert action["client"]["famille"] == "ADM - Administration" and action["client"]["mode_de_reglement"] == "Virement 30 jours"
+    assert action["client"]["famille"] == "ADM - Administration" and action["client"]["regime_fiscal"] == "Virement 30 jours"
     done = call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
     assert done["cree"] and "attention" not in done and len(done["etapes"]) == 3
     created = next(c for c in fake.tables["GCPCLI"] if c["CODE"] == "BAINSMUNI")
-    address = next(a for a in fake.tables["GCPADR"] if a["COMPOSANT_IDENT"] == created["IDENT"])
+    address = next(a for a in fake.tables["GCPADR"] if a["COMPOSANT_IDENT"] == created["IDENT"] and a["COMPOSANT"] == "GCPCLI")
     assert created["GCPADRF_IDENT"] == address["IDENT"] and address["VILLE"] == "STRASBOURG"
+    assert done["etapes"][2].endswith("vérifié")
 
     update = call(server, "prepare_client_update", code="MAIRIEX", client_fields={"DESIG": "Mairie de Xénia-les-Bains"},
                   address_fields={"CP": "67100"})
@@ -401,3 +405,27 @@ def test_refusal_reported_as_failed_when_oxygen_does_nothing():
     action = call(server, "prepare_quote_refusal", numero="DE26000400", motif_code="PRIX")
     done = call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
     assert done["refuse"] is False and done["reponse_oxygene"]["WEBS_REFU"][0]["RESULTAT"][0]["MSG"] == "rien fait"
+
+
+def test_client_update_starts_from_live_record():
+    fake = FakeOxygen()
+    fake.live_clients = True
+    server = _server(fake)
+    real_handler = fake.handler
+
+    def stale(request):
+        body = request.content.decode()
+        if "<table>GCPCLI</table>" in body and fake.logged_in:
+            from tests.fake_oxygen import _result, _xml_row
+            fake.calls.append("GetTable")
+            old = {**fake.tables["GCPCLI"][0], "SIRET": "ANCIEN"}
+            return httpx.Response(200, text=_result("GetTable", "<NewDataSet>" + _xml_row("GCPCLI", old) + "</NewDataSet>"))
+        return real_handler(request)
+
+    fake.tables["GCPCLI"][0]["SIRET"] = "RECENT"
+    fake.handler = stale
+    server = _server(fake)
+    action = call(server, "prepare_client_update", code="MAIRIEX", client_fields={"DESIG": "Nouveau nom"})
+    call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
+    sent = [v for op, v in fake.writes if op == "SetClient"][0]
+    assert "<SIRET>RECENT</SIRET>" in sent and "ANCIEN" not in sent

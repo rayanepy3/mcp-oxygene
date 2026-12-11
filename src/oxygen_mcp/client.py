@@ -432,6 +432,9 @@ class OxygenClient:
             for table in invalidate:
                 self.invalidate_cache(table)
             refusal = oxygen_refusal(xml)
+            # Constaté : juste après RefuseDevis, la même session relit encore l'ancien état. Nouvelle session
+            # pour toute relecture qui suit une écriture.
+            self._logout()
             if refusal and raise_on_refusal:
                 raise OxygenBusinessError(operation, "REFUS", refusal)
             return xml
