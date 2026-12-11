@@ -275,7 +275,15 @@ def test_template_keeps_chapters_and_free_items(monkeypatch):
     assert second["chapter"] == "ABONNEMENT MENSUEL"
 
 
-def test_quote_update_keeps_number_backs_up_and_checks(tmp_path):
+def test_quote_update_suspended_by_default():
+    server = _server(FakeOxygen())
+    template = call(server, "quote_as_template", numero="DE26000400")
+    preview = call(server, "preview_quote_update", numero="DE26000400", lines=template["lines"])
+    assert "suspendue" in call(server, "apply_quote_update", preview_id=preview["preview_id"], confirm=True)["erreur"]
+
+
+def test_quote_update_keeps_number_backs_up_and_checks(tmp_path, monkeypatch):
+    monkeypatch.setenv("OXYGEN_MCP_EXPERIMENTAL_QUOTE_UPDATE", "true")
     fake = FakeOxygen()
     server = _server_with_dirs(fake, tmp_path)
     template = call(server, "quote_as_template", numero="DE26000400")
@@ -361,3 +369,14 @@ def test_refused_write_is_reported():
     update = call(server, "prepare_client_update", code="MAIRIEX", address_fields={"VILLE": "REFUSE"})
     done = call(server, "confirm_oxygen_action", action_id=update["action_id"], confirm=True)
     assert "Ville refusée" in done["erreur"]
+
+
+def test_diagnose_quote_update_only_on_test_quotes():
+    fake = FakeOxygen()
+    server = _server(fake)
+    lines = [{"article_code": "INST-H", "quantity": 1, "designation": "Pose"}]
+    assert "TEST CLAUDE" in call(server, "diagnose_quote_update", numero="DE26000400", lines=lines, variant="base", confirm=True)["erreur"]
+    fake.tables["GCPEDEV"][0]["DESIG"] = "TEST CLAUDE - essai"
+    result = call(server, "diagnose_quote_update", numero="DE26000400", lines=lines, variant="numeros", confirm=True)
+    assert result["operation"] == "SetDevis" and "<NUMERO>D1|00001</NUMERO>" in fake.set_devis_payloads[0]
+    assert "erreur" in call(server, "diagnose_quote_update", numero="DE26000400", lines=lines, variant="x", confirm=True)

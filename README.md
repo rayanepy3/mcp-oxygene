@@ -23,7 +23,7 @@ de préparer des devis complets à partir d'un besoin client.
 | `quote_as_template` | Reprendre un devis existant (client, objet, lignes, prix, remises, textes) pour le dupliquer, le corriger ou s'en servir de modèle |
 | `search_quote_lines` | Retrouver dans les devis passés comment un produit ou une prestation a déjà été chiffré |
 | `preview_quote` | Préparer un devis complet pour un client : articles, quantités, prix, remises par ligne, textes, TVA, totaux HT / TTC et date de validité. C'est un aperçu à valider : rien n'est encore enregistré dans Oxygène |
-| `preview_quote_update` / `apply_quote_update` | **Modifier un devis existant** en gardant son numéro (lignes, quantités, prix, remises, objet), avec avant / après, sauvegarde du devis d'origine sur le poste et contrôle après écriture. Impossible sur un devis validé ou refusé |
+| `preview_quote_update` / `apply_quote_update` | ⚠️ **Suspendu** : au premier essai réel, Oxygène a supprimé les lignes articles du devis modifié. En attendant, corriger un devis = nouvelle version + refus de l'ancienne. (Réactivable pour essais avec `OXYGEN_MCP_EXPERIMENTAL_QUOTE_UPDATE=true`.) Prévu : **Modifier un devis existant** en gardant son numéro (lignes, quantités, prix, remises, objet), avec avant / après, sauvegarde du devis d'origine sur le poste et contrôle après écriture. Impossible sur un devis validé ou refusé |
 | `prepare_quote_refusal` | Passer un devis en « refusé » avec un motif Oxygène (PRIX, SOLUTION, PLUSBESOIN…) |
 | `prepare_quote_validation` | Valider définitivement un devis (accepté) |
 | `prepare_quote_transformation` | Transformer un devis en commande, bon de livraison ou facture |
