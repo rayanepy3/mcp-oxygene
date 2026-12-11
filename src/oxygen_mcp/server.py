@@ -20,9 +20,10 @@ from oxygen_mcp.quote import (
     build_quote_xml,
     parse_piece,
     parse_set_devis_response,
+    quote_to_template,
     resolve_customer,
 )
-from oxygen_mcp.soap import OxygenError, Row, parse_number
+from oxygen_mcp.soap import OxygenError, Row, check_read_filter, check_table_name, parse_number
 from oxygen_mcp.text import normalize_search
 
 logging.basicConfig(level=logging.INFO)
@@ -44,6 +45,16 @@ Pour préparer un devis à partir d'un besoin client :
 6. Seulement après cette validation : create_quote(preview_id, confirm=True).
 Ne jamais appeler create_quote sans accord explicite de l'utilisateur sur l'aperçu exact.
 Ne jamais inventer un code article : utiliser uniquement des codes trouvés dans Oxygène.
+
+Pour dupliquer, corriger ou repartir d'un devis existant (modèle) :
+1. quote_as_template(numero) donne client, objet et lignes du devis dans le format de preview_quote.
+2. Appliquer les changements demandés (autre client, objet, lignes ajoutées / retirées, quantités, prix, remises).
+3. preview_quote avec ces lignes, validation de l'utilisateur, puis create_quote.
+Le devis d'origine n'est jamais modifié : la version corrigée est un nouveau devis, avec un nouveau numéro.
+Le dire à l'utilisateur.
+
+Questions sur les commandes, factures, livraisons, stock ou l'historique d'un client : read_oxygen_table
+(lecture seule). list_oxygen_operations montre ce que le webservice Oxygène de ce serveur sait faire.
 """
 
 
@@ -101,6 +112,7 @@ def _line_summary(row: Row) -> dict:
         "quantite": _num(row.get("QTE")) if code else None,
         "prix_unitaire_ht": _num(row.get("PUHT")) if code else None,
         "total_ht": _num(row.get("HT")) if code else None,
+        **({"remise_pct": _num(row.get("TAUX_REMISE"))} if code and _num(row.get("TAUX_REMISE")) else {}),
     }
 
 
@@ -126,6 +138,9 @@ class QuoteLineInput(BaseModel):
     comments_before: list[str] = Field(
         default_factory=list,
         description="Lignes commentaire à placer juste avant cet article (ex. titre de section « 1 - MATÉRIEL », « OPTION 1 »).",
+    )
+    discount_pct: float = Field(
+        default=0, ge=0, lt=100, description="Remise en % sur cette ligne (0 = pas de remise)."
     )
 
 
@@ -153,6 +168,48 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
     def oxygen_test_connection() -> dict:
         """Vérifie que le connecteur arrive à se connecter au webservice Oxygène."""
         return run(client.test_connection)
+
+    @mcp.tool()
+    def list_oxygen_operations(search: str | None = None) -> Any:
+        """Liste les opérations du webservice Oxygène de ce serveur, avec leurs paramètres.
+
+        Sert à savoir ce qu'Oxygène permet en plus (fiche client, commandes, factures, PDF…).
+        search : mot à chercher dans le nom de l'opération (ex. « client », « facture », « pdf »).
+        """
+        def action():
+            operations = client.list_operations()
+            if search:
+                needle = normalize_search(search)
+                operations = [o for o in operations if needle in normalize_search(o["operation"])]
+            return {"nombre": len(operations), "operations": operations}
+        return run(action)
+
+    @mcp.tool()
+    def read_oxygen_table(
+        table: str,
+        filter: str = "",
+        fields: list[str] | None = None,
+        limit: int = 50,
+        database: str = "GESCOM",
+    ) -> Any:
+        """Lecture seule d'une table Oxygène (commandes, factures, livraisons, stock, historique client…).
+
+        table : nom de la table Oxygène. Tables connues : GCPCLI (clients), GCPARTIC (articles),
+        GCPEDEV / GCPLDEV (entêtes / lignes de devis). Les autres pièces suivent le même principe
+        (GCPE… pour l'entête, GCPL… pour les lignes) : essayer le nom, une table inconnue renvoie une erreur.
+        filter : condition de lecture, ex. GCPCLI_CODE='MAIRIEX' (fortement conseillé sur les grosses tables).
+        fields : colonnes à garder (vide = toutes). limit : 200 lignes au plus.
+        Rien n'est jamais modifié dans Oxygène par cet outil.
+        """
+        def action():
+            rows = client.get_table(check_table_name(table), check_read_filter(filter), check_table_name(database))
+            total = len(rows)
+            rows = rows[: max(1, min(200, limit))]
+            if fields:
+                wanted = {f.strip().upper() for f in fields if f.strip()}
+                rows = [{k: v for k, v in r.items() if k.upper() in wanted} for r in rows]
+            return {"table": table, "lignes_trouvees": total, "lignes_renvoyees": len(rows), "lignes": rows}
+        return run(action)
 
     @mcp.tool()
     def search_clients(query: str, limit: int = 20) -> Any:
@@ -242,6 +299,27 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
         return run(action)
 
     @mcp.tool()
+    def quote_as_template(numero: str | None = None, ident: str | None = None) -> Any:
+        """Reprend un devis Oxygène existant pour le dupliquer, le corriger ou s'en servir de modèle.
+
+        Renvoie client_code, title et lines dans le format exact de preview_quote (articles, quantités, prix,
+        remises, désignations, textes et commentaires). Modifier ce qui doit l'être puis appeler preview_quote.
+        Rien n'est écrit : le devis d'origine reste tel quel, et la nouvelle version aura un nouveau numéro.
+        """
+        def action():
+            target = (ident or "").strip()
+            if not target:
+                if not numero:
+                    return {"erreur": "Indique le numéro du devis (ou son IDENT)."}
+                row = client.find_one("GCPEDEV", "NUMERO_DOC", numero)
+                if not row:
+                    return {"erreur": f"Aucun devis Oxygène avec le numéro {numero}."}
+                target = row.get("IDENT", "")
+            header, lines = parse_piece(client.get_piece(target))
+            return quote_to_template(header, lines)
+        return run(action)
+
+    @mcp.tool()
     def search_quote_lines(keywords: str, limit: int = 30) -> Any:
         """Cherche des lignes de devis existants contenant ces mots (désignation ou code article).
 
@@ -325,6 +403,7 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                     supplier_reference=line.supplier_reference,
                     designation=line.designation,
                     comments_before=list(line.comments_before),
+                    discount_pct=line.discount_pct,
                 ))
             preview = build_preview(
                 title=title,
@@ -381,12 +460,29 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
             }
             try:
                 header, lines = parse_piece(client.get_piece(created.ident))
-                result["controle_oxygene"] = {
+                control = {
                     "total_ht": _num(header.get("HT")),
                     "total_tva": _num(header.get("TVA")),
                     "total_ttc": _num(header.get("TTC")),
                     "nombre_de_lignes": len(lines),
                 }
+                expected = {
+                    "total_ht": stored.preview.amount_excl_tax,
+                    "total_tva": stored.preview.tax_amount,
+                    "total_ttc": stored.preview.amount_incl_tax,
+                }
+                gaps = {
+                    k: {"apercu": v, "oxygene": control[k]}
+                    for k, v in expected.items()
+                    if control[k] is not None and abs(control[k] - v) > 0.01
+                }
+                if gaps:
+                    control["ecarts_avec_l_apercu"] = gaps
+                    control["a_faire"] = (
+                        "Les totaux recalculés par Oxygène diffèrent de l'aperçu : prévenir l'utilisateur "
+                        "et lui demander de vérifier le devis dans Oxygène. Ne pas le recréer."
+                    )
+                result["controle_oxygene"] = control
             except Exception as exc:
                 result["controle_oxygene"] = f"Relecture impossible ({exc}). Le devis est créé : ne pas le recréer."
             return result

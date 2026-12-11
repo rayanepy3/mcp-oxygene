@@ -38,6 +38,7 @@ from oxygen_mcp.soap import (
     normalize_namespace,
     result_code,
     wsdl_operation_parameters,
+    wsdl_operations_detail,
 )
 from oxygen_mcp.text import article_text_from_row, normalize_article_text, search_rows
 
@@ -193,7 +194,16 @@ class OxygenClient:
             operations = extract_wsdl_operations(self._discover())
             self._authenticated = False
             self._login()
-            return {"connexion": "OK", "dossier": self.config.folder, "operations_disponibles": len(operations)}
+            return {
+                "connexion": "OK",
+                "dossier": self.config.folder,
+                "operations_disponibles": len(operations),
+                "operations": operations,
+            }
+
+    def list_operations(self) -> list[dict]:
+        """Opérations proposées par le webservice Oxygène de ce serveur (lecture du WSDL, sans connexion)."""
+        return wsdl_operations_detail(self._discover())
 
     def get_table(self, table: str, filter_expr: str = "", database: str = "GESCOM") -> list[Row]:
         try:

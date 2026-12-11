@@ -178,6 +178,42 @@ def wsdl_operation_parameters(xml: str, operation: str) -> list[str]:
     return [p for p in params if p.lower() != operation.lower()]
 
 
+def wsdl_operations_detail(xml: str) -> list[dict]:
+    """Opérations du WSDL avec leurs paramètres et leur description (si le webservice en fournit une)."""
+    details = []
+    for name in extract_wsdl_operations(xml):
+        documentation = None
+        op = re.search(
+            rf"<(?:[\w.-]+:)?operation\b[^>]*\bname=[\"']{re.escape(name)}[\"'][^>]*>([\s\S]*?)</(?:[\w.-]+:)?operation\s*>",
+            xml,
+            re.I,
+        )
+        if op:
+            doc = _tag_content(op.group(1), "documentation")
+            if doc and doc.strip():
+                documentation = decode_xml_entities(re.sub(r"<[^>]+>", "", doc)).strip()
+        details.append({"operation": name, "parametres": wsdl_operation_parameters(xml, name), "description": documentation})
+    return details
+
+
+_SAFE_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+_FORBIDDEN_FILTER = re.compile(r";|--|/\*|\b(insert|update|delete|drop|alter|create|exec|execute|merge|truncate|grant)\b", re.I)
+
+
+def check_table_name(value: str) -> str:
+    value = (value or "").strip()
+    if not _SAFE_NAME.match(value):
+        raise ValueError(f"Nom de table ou de base Oxygène invalide : {value!r} (lettres, chiffres et _ uniquement).")
+    return value
+
+
+def check_read_filter(value: str) -> str:
+    value = (value or "").strip()
+    if _FORBIDDEN_FILTER.search(value):
+        raise ValueError("Filtre refusé : seule une condition de lecture (WHERE) est autorisée, sans ; ni commande SQL.")
+    return value
+
+
 _TECHNICAL = re.compile(r"^(NOK|KO|BADRESULT|E_BADRESULT|E_[A-Z0-9_:-]+|(ERROR|ERREUR)(\s|:|$).*)$")
 
 

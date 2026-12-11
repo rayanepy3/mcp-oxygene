@@ -65,6 +65,7 @@ class QuoteLine:
     vat_rate: float = 0.0
     tax_amount: float = 0.0
     supplier_reference: str | None = None
+    discount_pct: float = 0.0
 
 
 @dataclass
@@ -114,6 +115,7 @@ class QuotePreview:
                     "prix_unitaire_ht": line.unit_price,
                     "total_ht": line.amount_excl_tax,
                     "tva_pct": line.vat_rate,
+                    **({"remise_pct": line.discount_pct} if line.discount_pct else {}),
                 }
                 if line.kind == "ARTICLE"
                 else {"type": "commentaire", "texte": line.description}
@@ -151,6 +153,7 @@ class DraftLine:
     supplier_reference: str | None = None
     designation: str | None = None  # remplace la désignation catalogue (articles génériques)
     comments_before: list[str] = field(default_factory=list)  # titres de section, etc.
+    discount_pct: float = 0.0  # remise en % sur la ligne
 
 
 def _add_comments(preview: "QuotePreview", comments: list[str]) -> None:
@@ -210,6 +213,9 @@ def build_preview(
             raise ValueError(f"Article Oxygène {code or 'inconnu'} incomplet : {', '.join(missing)}.")
         if draft.quantity <= 0:
             raise ValueError(f"Quantité invalide pour l'article {code}.")
+        discount = float(draft.discount_pct or 0)
+        if not 0 <= discount < 100:
+            raise ValueError(f"Remise invalide pour l'article {code} : {discount} % (entre 0 et 99,99).")
 
         # Désignation article + texte détaillé, sans répéter la désignation.
         detail_lines = [
@@ -226,7 +232,7 @@ def build_preview(
             )
 
         _add_comments(preview, draft.comments_before)
-        amount = round_money(draft.quantity * unit_price)
+        amount = round_money(draft.quantity * unit_price * (1 - discount / 100))
         tax = round_money(amount * draft.vat_rate / 100)
         preview.lines.append(QuoteLine(
             kind="ARTICLE",
@@ -240,6 +246,7 @@ def build_preview(
             vat_rate=draft.vat_rate,
             tax_amount=tax,
             supplier_reference=(draft.supplier_reference or None),
+            discount_pct=discount,
         ))
         for comment in overflow:
             preview.lines.append(QuoteLine(kind="TEXT", description=comment))
@@ -280,7 +287,7 @@ def build_quote_xml(preview: QuotePreview) -> str:
             _el("GCPARTIC_IDENT", line.article_ident), _el("GCPARTIC_CODE", line.article_code),
             _el("DESIG", line.description), _el("DATE_CREATION", quote_date),
             _el("QTE", fmt(line.quantity)), _el("PUHT", fmt(line.unit_price)), _el("HT", fmt(line.amount_excl_tax)),
-            _el("TAUX_REMISE", "0.00"), _el("GCPTVA_IDENT", line.vat_ident),
+            _el("TAUX_REMISE", fmt(line.discount_pct)), _el("GCPTVA_IDENT", line.vat_ident),
             _el("GCPDEPOT_IDENT", preview.default_depot_ident),
             _el("QTT", "0.00"), _el("STYLE", "0"), _el("DETAIL", "0"), _el("QTE_SOLDEE", "0.00"),
             _el("COUTDEEE", "0.00"), _el("PUHTDEEE", fmt(line.unit_price)), _el("HTDEEE", fmt(line.amount_excl_tax)),
@@ -344,3 +351,57 @@ def parse_piece(xml: str) -> tuple[Row, list[Row]]:
     if not header:
         raise ValueError("La relecture Oxygène ne contient aucune entête de devis (GCPEDEV).")
     return header, dataset_rows(xml, "GCPLDEV")
+
+
+def _line_order(row: Row, position: int) -> tuple[float, int]:
+    number = parse_number(row.get("NUMERO"))
+    return (number if number is not None else float(position), position)
+
+
+def quote_to_template(header: Row, lines: list[Row]) -> dict:
+    """Transforme un devis Oxygène existant en lignes réutilisables telles quelles par preview_quote.
+
+    Les lignes commentaire placées avant un article deviennent ses comments_before, celles placées après
+    (y compris la suite d'un texte trop long) ses comments_after. Prix, remises et textes sont repris à l'identique.
+    """
+    ordered = [row for _, row in sorted(((_line_order(r, i), r) for i, r in enumerate(lines)), key=lambda x: x[0])]
+    template_lines: list[dict] = []
+    pending: list[str] = []
+    warnings: list[str] = []
+    for row in ordered:
+        code = (row.get("GCPARTIC_CODE") or "").strip()
+        text = (row.get("DESIG") or "").replace("\r\n", "\n").strip()
+        if not code:
+            if text:
+                (template_lines[-1]["comments_after"] if template_lines and not pending else pending).append(text)
+            continue
+        parts = [p.strip() for p in text.split("\n") if p.strip()]
+        quantity = parse_number(row.get("QTE")) or 0.0
+        if quantity <= 0:
+            warnings.append(f"L'article {code} a une quantité de {quantity} dans le devis d'origine : à corriger avant l'aperçu.")
+        line = {
+            "article_code": code,
+            "quantity": quantity,
+            "unit_price_ht": parse_number(row.get("PUHT")),
+            "discount_pct": parse_number(row.get("TAUX_REMISE")) or 0.0,
+            "designation": parts[0] if parts else None,
+            "description": "\n".join(parts[1:]) or None,
+            "comments_before": pending,
+            "comments_after": [],
+        }
+        if (row.get("INFO1") or "").strip():
+            line["supplier_reference"] = row["INFO1"].strip()
+        template_lines.append(line)
+        pending = []
+    if pending:
+        if template_lines:
+            template_lines[-1]["comments_after"].extend(pending)
+        else:
+            warnings.append("Le devis d'origine ne contient aucune ligne article : rien à reprendre.")
+    return {
+        "devis_origine": (header.get("NUMERO_DOC") or "").strip() or None,
+        "client_code": (header.get("GCPCLI_CODE") or "").strip() or None,
+        "title": (header.get("DESIG") or "").strip() or None,
+        "lines": template_lines,
+        "avertissements": warnings,
+    }
