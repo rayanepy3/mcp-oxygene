@@ -16,8 +16,8 @@ def _server(fake: FakeOxygen, **config_overrides):
     return create_server(config, client)
 
 
-def call(server, name, **args):
-    result = asyncio.run(server.call_tool(name, args))
+def call(server, tool_name, /, **args):
+    result = asyncio.run(server.call_tool(tool_name, args))
     content = result[0] if isinstance(result, tuple) else result
     return json.loads(content[0].text) if content else None
 
@@ -166,7 +166,7 @@ def test_discount_in_preview_and_xml():
     assert "<TAUX_REMISE>15.00</TAUX_REMISE>" in xml and "<HT>170.00</HT>" in xml
     with pytest.raises(Exception):
         call(server, "preview_quote", client_code="MAIRIEX", title="x", lines=[
-            {"article_code": "INST-H", "quantity": 1, "discount_pct": 120}])
+            {"article_code": "INST-H", "quantity": 1, "discount_pct": 101}])
 
 
 def test_create_reports_gap_with_oxygen_totals():
@@ -234,3 +234,130 @@ def test_export_quote_pdf(tmp_path, monkeypatch):
     assert done["taille_octets"] > 0 and open(done["pdf"], "rb").read().startswith(b"%PDF")
     assert fake.pdf_request == ("GCPEDEV", "devis.rpt", "D1") and fake.pdf_polls == 2
     assert "Wi-Fi" not in done["pdf"] and "DE26000400" in done["pdf"]
+
+
+def _server_with_dirs(fake, tmp_path, **overrides):
+    return _server(fake, pdf_dir=str(tmp_path / "pdf"), **overrides)
+
+
+def test_chapters_in_preview_and_xml():
+    fake = FakeOxygen()
+    server = _server(fake)
+    preview = call(server, "preview_quote", client_code="MAIRIEX", title="Chapitres", lines=[
+        {"article_code": "AP-WIFI6", "quantity": 2, "chapter": "MATERIEL ET INSTALLATION", "designation": "Borne"},
+        {"article_code": "INST-H", "quantity": 1, "chapter": "MATERIEL ET INSTALLATION", "designation": "Pose"},
+        {"article_code": "INST-H", "quantity": 1, "unit_price_ht": 30, "chapter": "ABONNEMENT MENSUEL", "designation": "Suivi"},
+    ])
+    kinds = [l["type"] for l in preview["lignes"]]
+    assert kinds == ["chapitre", "article", "article", "total_chapitre", "chapitre", "article", "total_chapitre"]
+    assert preview["lignes"][3] == {"type": "total_chapitre", "texte": "Total MATERIEL ET INSTALLATION", "total_ht": 444.8}
+    call(server, "create_quote", preview_id=preview["preview_id"], confirm=True)
+    xml = fake.set_devis_payloads[0]
+    assert "<STYLE>3</STYLE>" in xml and "<STYLE>4</STYLE>" in xml and "<CHAPITRE>2</CHAPITRE>" in xml
+    assert "<MT>444.80</MT>" in xml
+
+
+def test_template_keeps_chapters_and_free_items(monkeypatch):
+    from oxygen_mcp.quote import quote_to_template
+
+    header = {"NUMERO_DOC": "26000448", "GCPCLI_CODE": "BURELAND", "DESIG": "Backup"}
+    lines = [
+        {"NUMERO": "00000487|01000", "DESIG": "MATERIEL ET INSTALLATION ", "STYLE": "3", "CHAPITRE": "1"},
+        {"NUMERO": "00000487|02000", "GCPARTIC_CODE": "SIM", "DESIG": "CARTE SIM / OFFERTE", "QTE": "1.00", "PUHT": "9.00", "TAUX_REMISE": "100.00", "STYLE": "0"},
+        {"NUMERO": "00000487|03000", "DESIG": "", "STYLE": "2"},
+        {"NUMERO": "00000487|04000", "DESIG": "Total MATERIEL ET INSTALLATION", "STYLE": "4"},
+        {"NUMERO": "00000487|05000", "DESIG": "ABONNEMENT MENSUEL", "STYLE": "3"},
+        {"NUMERO": "00000487|0:000", "GCPARTIC_CODE": "BACKUP", "DESIG": "BACKUP 250G", "QTE": "1.00", "PUHT": "85.00", "STYLE": "0"},
+    ]
+    template = quote_to_template(header, lines)
+    first, second = template["lines"]
+    assert first["chapter"] == "MATERIEL ET INSTALLATION" and first["discount_pct"] == 100 and first["comments_after"] == []
+    assert second["chapter"] == "ABONNEMENT MENSUEL"
+
+
+def test_quote_update_keeps_number_backs_up_and_checks(tmp_path):
+    fake = FakeOxygen()
+    server = _server_with_dirs(fake, tmp_path)
+    template = call(server, "quote_as_template", numero="DE26000400")
+    template["lines"][1]["quantity"] = 8
+    refused = call(server, "create_quote", preview_id=call(server, "preview_quote_update", numero="DE26000400", lines=template["lines"])["preview_id"], confirm=True)
+    assert "apply_quote_update" in refused["erreur"]
+
+    preview = call(server, "preview_quote_update", numero="DE26000400", lines=template["lines"], title="Wi-Fi v2")
+    assert preview["modification_du_devis"] == "DE26000400" and preview["avant"]["total_ht"] == 1234.5
+    assert call(server, "apply_quote_update", preview_id=preview["preview_id"])["erreur"].startswith("Modification non confirmée")
+    assert not fake.set_devis_payloads
+    done = call(server, "apply_quote_update", preview_id=preview["preview_id"], confirm=True)
+    xml = fake.set_devis_payloads[0]
+    assert "<IDENT>D1</IDENT>" in xml and "<NUMERO_DOC>DE26000400</NUMERO_DOC>" in xml and "<DESIG>Wi-Fi v2</DESIG>" in xml
+    assert done["modifie"] and open(done["sauvegarde_avant"], encoding="utf-8").read().startswith("<")
+    # le faux Oxygène relit l'ancien total : l'écart doit être signalé
+    assert any("total HT" in a for a in done["controle_oxygene"]["anomalies"])
+
+
+def test_update_refused_on_validated_quote():
+    fake = FakeOxygen()
+    fake.tables["GCPEDEV"][0]["VALIDEE"] = "1"
+    server = _server(fake)
+    result = call(server, "preview_quote_update", numero="DE26000400", lines=[{"article_code": "INST-H", "quantity": 1}])
+    assert "validé" in result["erreur"]
+
+
+def test_refusal_validation_and_transformation():
+    fake = FakeOxygen()
+    server = _server(fake)
+    unknown = call(server, "prepare_quote_refusal", numero="DE26000400", motif_code="NOPE")
+    assert {"code": "PRIX", "libelle": "TARIFS OFFRE CONCURRENTE MOINS CHERE"} in unknown["motifs"]
+
+    invoice = call(server, "prepare_quote_transformation", numero="DE26000400", target="facture", date="2026-12-15")
+    assert "avoir" in invoice["attention"] and not fake.writes
+    assert "non confirmée" in call(server, "confirm_oxygen_action", action_id=invoice["action_id"])["erreur"]
+    done = call(server, "confirm_oxygen_action", action_id=invoice["action_id"], confirm=True)
+    assert done["piece_creee"][0]["numero"] == "FA26000999" and fake.transform_date.startswith("2026-12-15")
+    assert "introuvable" in call(server, "confirm_oxygen_action", action_id=invoice["action_id"], confirm=True)["erreur"]
+
+    refusal = call(server, "prepare_quote_refusal", numero="DE26000400", motif_code="prix")
+    done = call(server, "confirm_oxygen_action", action_id=refusal["action_id"], confirm=True)
+    assert done["etat_dans_oxygene"] == "refusé"
+    assert "déjà refusé" in call(server, "prepare_quote_validation", numero="DE26000400")["erreur"]
+
+
+def test_actions_blocked_when_write_disabled():
+    fake = FakeOxygen()
+    server = _server(fake, write_enabled=False)
+    action = call(server, "prepare_quote_validation", numero="DE26000400")
+    assert action["ecriture_autorisee"] is False
+    assert "désactivées" in call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)["erreur"]
+    assert not fake.writes
+
+
+def test_client_creation_and_update(tmp_path):
+    fake = FakeOxygen()
+    server = _server_with_dirs(fake, tmp_path)
+    assert "existe déjà" in call(server, "prepare_client_creation", code="MAIRIEX", name="x", family_code="ADM",
+                                 address="a", postal_code="1", city="c")["erreur"]
+    action = call(server, "prepare_client_creation", code="bainsmuni", name="Bains Municipaux", family_code="adm",
+                  address="10 Bd de la Victoire", postal_code="67000", city="Strasbourg", siret="84814574400027")
+    assert action["client"]["famille"] == "ADM - Administration" and action["client"]["mode_de_reglement"] == "Virement 30 jours"
+    done = call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
+    assert done["cree"] and "attention" not in done and len(done["etapes"]) == 3
+    created = next(c for c in fake.tables["GCPCLI"] if c["CODE"] == "BAINSMUNI")
+    address = next(a for a in fake.tables["GCPADR"] if a["COMPOSANT_IDENT"] == created["IDENT"])
+    assert created["GCPADRF_IDENT"] == address["IDENT"] and address["VILLE"] == "STRASBOURG"
+
+    update = call(server, "prepare_client_update", code="MAIRIEX", client_fields={"DESIG": "Mairie de Xénia-les-Bains"},
+                  address_fields={"CP": "67100"})
+    assert update["fiche"]["DESIG"] == {"avant": "Mairie de Xénia", "apres": "Mairie de Xénia-les-Bains"}
+    assert "ne peut pas" in call(server, "prepare_client_update", code="MAIRIEX", client_fields={"CODE": "X"})["erreur"]
+    done = call(server, "confirm_oxygen_action", action_id=update["action_id"], confirm=True)
+    assert done["modifie"] and "champs_non_pris_en_compte" not in done
+    assert fake.tables["GCPCLI"][0]["DESIG"] == "Mairie de Xénia-les-Bains" and fake.tables["GCPADR"][0]["CP"] == "67100"
+    assert "SetDevis" not in fake.calls
+
+
+def test_refused_write_is_reported():
+    fake = FakeOxygen()
+    server = _server(fake)
+    update = call(server, "prepare_client_update", code="MAIRIEX", address_fields={"VILLE": "REFUSE"})
+    done = call(server, "confirm_oxygen_action", action_id=update["action_id"], confirm=True)
+    assert "Ville refusée" in done["erreur"]

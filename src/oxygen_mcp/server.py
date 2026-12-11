@@ -7,8 +7,9 @@ import logging
 import re
 import secrets
 import time
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Callable
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
@@ -24,8 +25,20 @@ from oxygen_mcp.quote import (
     parse_set_devis_response,
     quote_to_template,
     resolve_customer,
+    to_oxygen_datetime,
+    today_paris,
 )
-from oxygen_mcp.soap import OxygenError, Row, check_read_filter, check_table_name, parse_number
+from oxygen_mcp.soap import (
+    OxygenError,
+    Row,
+    check_read_filter,
+    check_table_name,
+    filter_literal,
+    find_values,
+    parse_number,
+    record_xml,
+    xml_to_records,
+)
 from oxygen_mcp.text import normalize_search
 
 logging.basicConfig(level=logging.INFO)
@@ -60,6 +73,16 @@ Questions sur les commandes, factures, livraisons, stock ou l'historique d'un cl
 et oxygen_read appelle n'importe laquelle de ses opérations de lecture (Get…, ListeEtats).
 
 PDF d'un devis : export_quote_pdf. Il enregistre le PDF sur le poste et renvoie son chemin.
+
+Modifier un devis existant (même numéro) : quote_as_template, appliquer les changements, preview_quote_update,
+montrer l'avant / après à l'utilisateur, puis apply_quote_update(preview_id, confirm=True) après son accord.
+Chapitres : le champ chapter d'une ligne crée le titre et le total de chapitre Oxygène.
+
+Fiche client, refus / acceptation d'un devis, transformation en commande, BL ou facture :
+1. l'outil prepare_… correspondant décrit exactement ce qui sera fait (rien n'est écrit) ;
+2. montrer ce résumé à l'utilisateur et attendre son accord explicite ;
+3. confirm_oxygen_action(action_id, confirm=True).
+Une facture et une validation définitive ne peuvent pas être annulées : le rappeler avant de demander l'accord.
 """
 
 
@@ -145,7 +168,12 @@ class QuoteLineInput(BaseModel):
         description="Lignes commentaire à placer juste avant cet article (ex. titre de section « 1 - MATÉRIEL », « OPTION 1 »).",
     )
     discount_pct: float = Field(
-        default=0, ge=0, lt=100, description="Remise en % sur cette ligne (0 = pas de remise)."
+        default=0, ge=0, le=100, description="Remise en % sur cette ligne (0 = pas de remise, 100 = offert)."
+    )
+    chapter: str | None = Field(
+        default=None,
+        description="Chapitre Oxygène de la ligne (ex. « MATERIEL ET INSTALLATION », « ABONNEMENT MENSUEL ») : "
+        "le titre et le total du chapitre sont ajoutés automatiquement. Les lignes d'un même chapitre se suivent.",
     )
 
 
@@ -154,12 +182,27 @@ class StoredPreview:
     expires_at: float
     preview: QuotePreview
     xml: str
+    update_of: Row | None = None  # entête du devis modifié (None = nouveau devis)
+    original_xml: str = ""
+
+
+@dataclass
+class StoredAction:
+    expires_at: float
+    summary: dict
+    execute: Callable[[], dict]
+
+
+PIECE_TABLES = {"devis": "GCPEDEV", "commande": "GCPECOM", "bl": "GCPEBL", "facture": "GCPEFAC"}
+PROTECTED_FIELDS = {"IDENT", "CODE", "DATE_CREATION", "HEURE_CREATION", "DATE_MAJ", "HEURE_MAJ", "USER_MAJ",
+                    "CPT_MAJ", "COMPOSANT", "COMPOSANT_IDENT"}
 
 
 def create_server(config: OxygenConfig | None = None, client: OxygenClient | None = None) -> FastMCP:
     config = config or OxygenConfig.from_env()
     client = client or OxygenClient(config)
     previews: dict[str, StoredPreview] = {}
+    actions: dict[str, StoredAction] = {}
     mcp = FastMCP("oxygen", instructions=INSTRUCTIONS)
 
     def run(action) -> Any:
@@ -199,9 +242,10 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
     ) -> Any:
         """Lecture seule d'une table Oxygène (commandes, factures, livraisons, stock, historique client…).
 
-        table : nom de la table Oxygène. Tables connues : GCPCLI (clients), GCPARTIC (articles),
-        GCPEDEV / GCPLDEV (entêtes / lignes de devis). Les autres pièces suivent le même principe
-        (GCPE… pour l'entête, GCPL… pour les lignes) : essayer le nom, une table inconnue renvoie une erreur.
+        table : nom de la table Oxygène. Tables connues : GCPCLI (clients), GCPADR (adresses), GCPCONTA (contacts),
+        GCPARTIC (articles), GCPFCLT (familles clients), GCPREGM (modes de règlement), GCPREFUS (motifs de refus),
+        pièces de vente : GCPEDEV devis, GCPECOM commandes, GCPEBL bons de livraison, GCPEFAC factures
+        (entêtes ; lignes : GCPLDEV, GCPLCOM, GCPLBL, GCPLFAC). Attention : une table inconnue renvoie 0 ligne.
         filter : condition de lecture, ex. GCPCLI_CODE='MAIRIEX' (fortement conseillé sur les grosses tables).
         fields : colonnes à garder (vide = toutes). limit : 200 lignes au plus.
         Rien n'est jamais modifié dans Oxygène par cet outil.
@@ -429,6 +473,18 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 return {"erreur": f"Aucun client Oxygène avec le code {client_code}."}
             customer = resolve_customer(customer_row)
             folder = client.get_folder_parameters()
+            preview = build_preview(
+                title=title,
+                customer=customer,
+                lines=make_drafts(lines),
+                folder_parameters=folder,
+                fallback_validity_days=config.quote_validity_days,
+                default_depot_ident=config.default_depot_ident,
+            )
+            return store_preview(StoredPreview(0, preview, build_quote_xml(preview)))
+        return run(action)
+
+    def make_drafts(lines: list[QuoteLineInput]) -> list[DraftLine]:
             vat_rates: dict[str, float] = {}
             drafts: list[DraftLine] = []
             for line in lines:
@@ -457,29 +513,25 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                     designation=line.designation,
                     comments_before=list(line.comments_before),
                     discount_pct=line.discount_pct,
+                    chapter=line.chapter,
                 ))
-            preview = build_preview(
-                title=title,
-                customer=customer,
-                lines=drafts,
-                folder_parameters=folder,
-                fallback_validity_days=config.quote_validity_days,
-                default_depot_ident=config.default_depot_ident,
-            )
-            xml = build_quote_xml(preview)
-            now = time.time()
-            for key in [k for k, v in previews.items() if v.expires_at < now]:
-                previews.pop(key, None)
-            preview_id = secrets.token_hex(6)
-            previews[preview_id] = StoredPreview(now + PREVIEW_TTL_SECONDS, preview, xml)
-            result = preview.summary()
-            result["preview_id"] = preview_id
-            result["creation_autorisee"] = config.write_enabled
-            result["a_faire"] = (
-                "Montrer cet aperçu à l'utilisateur et attendre sa validation explicite avant create_quote."
-            )
-            return result
-        return run(action)
+            return drafts
+
+    def store_preview(stored: StoredPreview) -> dict:
+        now = time.time()
+        for key in [k for k, v in previews.items() if v.expires_at < now]:
+            previews.pop(key, None)
+        preview_id = secrets.token_hex(6)
+        stored.expires_at = now + PREVIEW_TTL_SECONDS
+        previews[preview_id] = stored
+        result = stored.preview.summary()
+        result["preview_id"] = preview_id
+        result["creation_autorisee"] = config.write_enabled
+        result["a_faire"] = (
+            "Montrer cet aperçu à l'utilisateur et attendre sa validation explicite avant "
+            + ("apply_quote_update." if stored.update_of else "create_quote.")
+        )
+        return result
 
     @mcp.tool()
     def create_quote(preview_id: str, confirm: bool = False) -> Any:
@@ -490,6 +542,8 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
         stored = previews.get(preview_id)
         if not stored or stored.expires_at < time.time():
             return {"erreur": "Aperçu introuvable ou expiré : relance preview_quote."}
+        if stored.update_of:
+            return {"erreur": "Cet aperçu modifie un devis existant : utilise apply_quote_update."}
         if not confirm:
             return {"erreur": "Création non confirmée. Passe confirm=True après validation de l'aperçu par l'utilisateur."}
 
@@ -540,6 +594,399 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 result["controle_oxygene"] = f"Relecture impossible ({exc}). Le devis est créé : ne pas le recréer."
             return result
         return run(action)
+
+    # ------------------------------------------------------------------ écritures avec confirmation
+
+    def backup(kind: str, ident: str, content: str) -> str:
+        folder = config.backup_directory
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{datetime.now():%Y%m%d-%H%M%S}_{kind}_{re.sub(r'[^\w-]+', '_', ident)}.xml"
+        path.write_text(content, encoding="utf-8")
+        return str(path)
+
+    def find_quote(numero: str) -> Row:
+        row = client.find_one("GCPEDEV", "NUMERO_DOC", numero)
+        if not row:
+            raise ValueError(f"Aucun devis Oxygène avec le numéro {numero}.")
+        return row
+
+    def quote_state(row: Row) -> str:
+        if (row.get("GCPREFUS_IDENT") or "").strip():
+            return "refusé"
+        if (row.get("VALIDEE") or "0").strip() not in {"", "0"}:
+            return "validé"
+        return "en cours"
+
+    def store_action(summary: dict, execute: Callable[[], dict]) -> dict:
+        now = time.time()
+        for key in [k for k, v in actions.items() if v.expires_at < now]:
+            actions.pop(key, None)
+        action_id = secrets.token_hex(6)
+        actions[action_id] = StoredAction(now + PREVIEW_TTL_SECONDS, summary, execute)
+        return {
+            **summary,
+            "action_id": action_id,
+            "ecriture_autorisee": config.write_enabled,
+            "a_faire": "Montrer ce résumé à l'utilisateur et attendre son accord explicite avant confirm_oxygen_action.",
+        }
+
+    @mcp.tool()
+    def preview_quote_update(numero: str, lines: list[QuoteLineInput], title: str | None = None) -> Any:
+        """Prépare la MODIFICATION d'un devis existant (même numéro) sans rien écrire.
+
+        lines : la liste COMPLÈTE des lignes du devis après modification (partir de quote_as_template).
+        title : nouvel objet (vide = objet actuel). Renvoie l'aperçu, l'avant / après et un preview_id pour
+        apply_quote_update. Impossible sur un devis validé ou refusé.
+        """
+        def action():
+            row = find_quote(numero)
+            state = quote_state(row)
+            if state != "en cours":
+                return {"erreur": f"Le devis {numero} est {state} : il ne peut plus être modifié."}
+            original = client.get_piece(row.get("IDENT", ""))
+            header, old_lines = parse_piece(original)
+            customer_row = client.find_one("GCPCLI", "CODE", header.get("GCPCLI_CODE", ""))
+            if not customer_row:
+                return {"erreur": f"Client {header.get('GCPCLI_CODE')} du devis introuvable dans Oxygène."}
+            preview = build_preview(
+                title=(title or "").strip() or header.get("DESIG", ""),
+                customer=resolve_customer(customer_row),
+                lines=make_drafts(lines),
+                folder_parameters=client.get_folder_parameters(),
+                fallback_validity_days=config.quote_validity_days,
+                default_depot_ident=config.default_depot_ident,
+            )
+            preview.quote_date = _day(header.get("DATE_CREATION")) or preview.quote_date
+            preview.valid_until = _day(header.get("DATE_FIN_VALIDITE")) or preview.valid_until
+            stored = StoredPreview(0, preview, build_quote_xml(preview, header), update_of=header, original_xml=original)
+            result = store_preview(stored)
+            result["modification_du_devis"] = numero
+            result["avant"] = {
+                "objet": header.get("DESIG"),
+                "total_ht": _num(header.get("HT")),
+                "total_ttc": _num(header.get("TTC")),
+                "lignes_articles": sum(1 for l in old_lines if (l.get("GCPARTIC_CODE") or "").strip()),
+            }
+            return result
+        return run(action)
+
+    @mcp.tool()
+    def apply_quote_update(preview_id: str, confirm: bool = False) -> Any:
+        """Applique dans Oxygène la modification préparée par preview_quote_update (même numéro de devis).
+
+        confirm doit valoir True, et seulement après accord explicite de l'utilisateur sur l'avant / après.
+        Une sauvegarde du devis d'origine est enregistrée sur le poste avant l'écriture.
+        """
+        stored = previews.get(preview_id)
+        if not stored or stored.expires_at < time.time() or not stored.update_of:
+            return {"erreur": "Aperçu de modification introuvable ou expiré : relance preview_quote_update."}
+        if not confirm:
+            return {"erreur": "Modification non confirmée. Passe confirm=True après accord de l'utilisateur."}
+
+        def action():
+            header = stored.update_of
+            ident = header.get("IDENT", "")
+            # Le devis a-t-il changé depuis l'aperçu (modifié dans Oxygène entre-temps) ?
+            current, _ = parse_piece(client.get_piece(ident))
+            for key in ("DATE_MAJ", "HEURE_MAJ", "HT"):
+                if (current.get(key) or "") != (header.get(key) or ""):
+                    previews.pop(preview_id, None)
+                    return {"erreur": "Le devis a été modifié dans Oxygène depuis l'aperçu : relance preview_quote_update."}
+            saved = backup("devis", header.get("NUMERO_DOC", ident), stored.original_xml)
+            previews.pop(preview_id, None)
+            client.write("SetDevis", {"value": stored.xml, "ctrl": 0}, invalidate=("GCPEDEV",))
+            result: dict[str, Any] = {"modifie": True, "numero": header.get("NUMERO_DOC"), "sauvegarde_avant": saved}
+            try:
+                after, lines = parse_piece(client.get_piece(ident))
+                expected_lines = sum(1 for l in stored.preview.lines if l.kind == "ARTICLE")
+                got_lines = sum(1 for l in lines if (l.get("GCPARTIC_CODE") or "").strip())
+                control = {
+                    "total_ht": _num(after.get("HT")), "total_ttc": _num(after.get("TTC")),
+                    "lignes_articles": got_lines,
+                }
+                problems = []
+                if got_lines != expected_lines:
+                    problems.append(f"{got_lines} lignes articles dans Oxygène au lieu de {expected_lines}")
+                if control["total_ht"] is not None and abs(control["total_ht"] - stored.preview.amount_excl_tax) > 0.01:
+                    problems.append(f"total HT {control['total_ht']} au lieu de {stored.preview.amount_excl_tax}")
+                if problems:
+                    control["anomalies"] = problems
+                    control["a_faire"] = (
+                        "Prévenir l'utilisateur : le devis dans Oxygène ne correspond pas à l'aperçu. "
+                        f"Le devis d'origine est sauvegardé dans {saved}. Ne pas relancer la modification."
+                    )
+                result["controle_oxygene"] = control
+            except Exception as exc:
+                result["controle_oxygene"] = f"Relecture impossible ({exc}). Vérifier le devis dans Oxygène."
+            return result
+        return run(action)
+
+    @mcp.tool()
+    def prepare_quote_refusal(numero: str, motif_code: str) -> Any:
+        """Prépare le passage d'un devis en « refusé » avec un motif Oxygène (rien n'est écrit).
+
+        motif_code : code du motif de refus (table GCPREFUS, ex. PRIX, SOLUTION, PLUSBESOIN, REPORT, AUTRE).
+        """
+        def action():
+            row = find_quote(numero)
+            state = quote_state(row)
+            if state != "en cours":
+                return {"erreur": f"Le devis {numero} est déjà {state}."}
+            motifs = client.get_table("GCPREFUS")
+            motif = next((m for m in motifs if (m.get("CODE") or "").strip().upper() == motif_code.strip().upper()), None)
+            if not motif:
+                return {"erreur": f"Motif {motif_code} inconnu.",
+                        "motifs": [{"code": m.get("CODE"), "libelle": m.get("DESIG")} for m in motifs]}
+
+            def execute():
+                client.write("RefuseDevis", {"IDENT": row["IDENT"], "IDENT_REFUS": motif["IDENT"]}, invalidate=("GCPEDEV",))
+                after = find_quote(numero)
+                return {"refuse": True, "numero": numero, "etat_dans_oxygene": quote_state(after), "motif": motif.get("DESIG")}
+
+            return store_action({
+                "action": "Refuser le devis",
+                "devis": numero, "client": row.get("GCPCLI_DESIG"), "objet": row.get("DESIG"),
+                "motif": f"{motif.get('CODE')} - {motif.get('DESIG')}",
+            }, execute)
+        return run(action)
+
+    @mcp.tool()
+    def prepare_quote_validation(numero: str) -> Any:
+        """Prépare la validation DÉFINITIVE d'un devis dans Oxygène (devis accepté), sans rien écrire.
+
+        Après validation, le devis ne peut plus être modifié.
+        """
+        def action():
+            row = find_quote(numero)
+            state = quote_state(row)
+            if state != "en cours":
+                return {"erreur": f"Le devis {numero} est déjà {state}."}
+
+            def execute():
+                client.write("ValideDocument", {"IDENT": row["IDENT"], "table": "GCPEDEV"}, invalidate=("GCPEDEV",))
+                after = find_quote(numero)
+                return {"valide": quote_state(after) == "validé", "numero": numero, "etat_dans_oxygene": quote_state(after)}
+
+            return store_action({
+                "action": "Valider définitivement le devis (accepté)",
+                "devis": numero, "client": row.get("GCPCLI_DESIG"), "objet": row.get("DESIG"),
+                "total_ht": _num(row.get("HT")),
+                "attention": "Action définitive : le devis ne pourra plus être modifié ensuite.",
+            }, execute)
+        return run(action)
+
+    @mcp.tool()
+    def prepare_quote_transformation(numero: str, target: str, date: str | None = None) -> Any:
+        """Prépare la transformation d'un devis en commande, bon de livraison ou facture (rien n'est écrit).
+
+        target : « commande », « bl » ou « facture ». date : date de la nouvelle pièce AAAA-MM-JJ (vide = aujourd'hui).
+        """
+        def action():
+            key = (target or "").strip().lower()
+            if key not in {"commande", "bl", "facture"}:
+                return {"erreur": "target doit valoir « commande », « bl » ou « facture »."}
+            row = find_quote(numero)
+            if quote_state(row) == "refusé":
+                return {"erreur": f"Le devis {numero} est refusé : il ne peut pas être transformé."}
+            day = (date or "").strip() or today_paris()
+            try:
+                datetime.strptime(day, "%Y-%m-%d")
+            except ValueError:
+                return {"erreur": "date doit être au format AAAA-MM-JJ."}
+            dest = PIECE_TABLES[key]
+
+            def execute():
+                before = {r.get("IDENT") for r in client.get_table(dest, f"GCPCLI_CODE={filter_literal(row.get('GCPCLI_CODE', ''))}")}
+                response = client.write("TransformerDocument", {
+                    "tablesrc": "GCPEDEV", "tabledest": dest, "IDENT": row["IDENT"],
+                    "date": to_oxygen_datetime(day), "ctrlstock": 0,
+                }, invalidate=("GCPEDEV",))
+                created = [r for r in client.get_table(dest, f"GCPCLI_CODE={filter_literal(row.get('GCPCLI_CODE', ''))}")
+                           if r.get("IDENT") not in before]
+                result: dict[str, Any] = {"transforme": True, "devis": numero, "en": key}
+                if created:
+                    result["piece_creee"] = [{"numero": r.get("NUMERO_DOC"), "ident": r.get("IDENT"),
+                                              "total_ht": _num(r.get("HT")), "total_ttc": _num(r.get("TTC"))} for r in created]
+                else:
+                    result["reponse_oxygene"] = xml_to_records(response)
+                    result["a_faire"] = "Aucune nouvelle pièce retrouvée : vérifier dans Oxygène avant de relancer."
+                return result
+
+            summary = {
+                "action": f"Transformer le devis en {key}",
+                "devis": numero, "client": row.get("GCPCLI_DESIG"), "objet": row.get("DESIG"),
+                "total_ht": _num(row.get("HT")), "total_ttc": _num(row.get("TTC")), "date_de_la_piece": day,
+            }
+            if key == "facture":
+                summary["attention"] = ("Une facture a un numéro définitif et ne peut pas être supprimée : "
+                                        "seul un avoir pourra l'annuler.")
+            return store_action(summary, execute)
+        return run(action)
+
+    def checked_changes(changes: dict[str, str] | None, record: Row, what: str) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for key, value in (changes or {}).items():
+            name = key.strip().upper()
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,40}", name):
+                raise ValueError(f"Champ {key!r} invalide.")
+            if name in PROTECTED_FIELDS:
+                raise ValueError(f"Le champ {name} de la {what} ne peut pas être modifié par le connecteur.")
+            result[name] = "" if value is None else str(value).strip()
+        return result
+
+    @mcp.tool()
+    def prepare_client_update(
+        code: str,
+        client_fields: dict[str, str] | None = None,
+        address_fields: dict[str, str] | None = None,
+    ) -> Any:
+        """Prépare la modification d'une fiche client Oxygène (rien n'est écrit).
+
+        client_fields : champs de la fiche (table GCPCLI), ex. {"DESIG": "…", "SIRET": "…", "GCPFCLT_IDENT": "2"}.
+        address_fields : champs de l'adresse principale (table GCPADR), ex. {"ADRESSE": "…", "CP": "…", "VILLE": "…"}.
+        Utiliser read_oxygen_table (GCPCLI / GCPADR) pour voir les noms de champs existants.
+        """
+        def action():
+            row = client.find_one("GCPCLI", "CODE", code)
+            if not row:
+                return {"erreur": f"Aucun client Oxygène avec le code {code}."}
+            cli_changes = checked_changes(client_fields, row, "fiche client")
+            address = None
+            adr_changes: dict[str, str] = {}
+            if address_fields:
+                address = client.find_one("GCPADR", "IDENT", row.get("GCPADRF_IDENT", ""))
+                if not address:
+                    return {"erreur": "Adresse principale du client introuvable : impossible de la modifier."}
+                adr_changes = checked_changes(address_fields, address, "adresse")
+            if not cli_changes and not adr_changes:
+                return {"erreur": "Aucun changement demandé."}
+            diff = {k: {"avant": row.get(k, ""), "apres": v} for k, v in cli_changes.items() if row.get(k, "") != v}
+            diff_adr = {k: {"avant": (address or {}).get(k, ""), "apres": v}
+                        for k, v in adr_changes.items() if (address or {}).get(k, "") != v}
+            new_fields = [k for k in [*cli_changes] if k not in row] + [k for k in adr_changes if address and k not in address]
+
+            def execute():
+                saved = backup("client", code, json.dumps({"GCPCLI": row, "GCPADR": address}, ensure_ascii=False, indent=1))
+                if cli_changes:
+                    client.write("SetClient", {"value": record_xml("GCPCLI", {**row, **cli_changes})}, invalidate=("GCPCLI",))
+                if adr_changes and address:
+                    client.write("SetAdresse", {"value": record_xml("GCPADR", {**address, **adr_changes})})
+                after = client.find_one("GCPCLI", "CODE", code) or {}
+                after_adr = client.find_one("GCPADR", "IDENT", row.get("GCPADRF_IDENT", "")) if adr_changes else None
+                not_applied = [k for k, v in cli_changes.items() if after.get(k, "") != v]
+                not_applied += [k for k, v in adr_changes.items() if after_adr is not None and after_adr.get(k, "") != v]
+                result = {"modifie": True, "client": code, "sauvegarde_avant": saved}
+                if not_applied:
+                    result["champs_non_pris_en_compte"] = not_applied
+                return result
+
+            summary = {"action": "Modifier la fiche client", "client": f"{code} - {row.get('DESIG')}",
+                       "fiche": diff, "adresse": diff_adr}
+            if new_fields:
+                summary["attention"] = f"Champs absents de la fiche actuelle (nom à vérifier) : {', '.join(new_fields)}"
+            return store_action(summary, execute)
+        return run(action)
+
+    @mcp.tool()
+    def prepare_client_creation(
+        code: str,
+        name: str,
+        family_code: str,
+        address: str,
+        postal_code: str,
+        city: str,
+        country: str = "FRANCE",
+        siret: str | None = None,
+        payment_mode_ident: str | None = None,
+        extra_address_fields: dict[str, str] | None = None,
+    ) -> Any:
+        """Prépare la création d'une fiche client (prospect) dans Oxygène, sans rien écrire.
+
+        family_code : famille client (table GCPFCLT : ADM, SOCIETE, PART, ECOLE, ASSO, PARTENAI, SANTE…).
+        payment_mode_ident : mode de règlement (table GCPREGM) ; vide = le plus utilisé par les clients existants.
+        extra_address_fields : autres champs de l'adresse (table GCPADR), ex. téléphone ou e-mail.
+        """
+        def action():
+            code_clean = code.strip().upper()
+            if not re.fullmatch(r"[A-Z0-9_.-]{2,20}", code_clean):
+                return {"erreur": "Code client invalide : 2 à 20 caractères, lettres, chiffres, _ . -"}
+            if client.find_one("GCPCLI", "CODE", code_clean):
+                return {"erreur": f"Le code client {code_clean} existe déjà dans Oxygène."}
+            families = client.get_table("GCPFCLT")
+            family = next((f for f in families if (f.get("CODE") or "").strip().upper() == family_code.strip().upper()), None)
+            if not family:
+                return {"erreur": f"Famille {family_code} inconnue.",
+                        "familles": [{"code": f.get("CODE"), "libelle": f.get("DESIG")} for f in families]}
+            modes = client.get_table("GCPREGM")
+            if payment_mode_ident:
+                mode = next((m for m in modes if m.get("IDENT") == payment_mode_ident.strip()), None)
+            else:
+                counts: dict[str, int] = {}
+                for c in client._cached_table("GCPCLI"):
+                    ident = (c.get("GCPREGM_IDENT") or "").strip()
+                    if ident:
+                        counts[ident] = counts.get(ident, 0) + 1
+                best = max(counts, key=counts.get) if counts else None
+                mode = next((m for m in modes if m.get("IDENT") == best), None)
+            if not mode:
+                return {"erreur": "Mode de règlement introuvable.",
+                        "modes": [{"ident": m.get("IDENT"), "libelle": m.get("DESIG")} for m in modes]}
+            extra = checked_changes(extra_address_fields, {}, "adresse")
+            cli_record = {
+                "IDENT": "", "CODE": code_clean, "DESIG": name.strip(), "SIRET": (siret or "").strip(),
+                "GCPFCLT_IDENT": family["IDENT"], "GCPREGM_IDENT": mode["IDENT"], "MONNAIE_CAPITAL_IDENT": "EUR",
+            }
+            adr_record = {
+                "IDENT": "", "COMPOSANT": "GCPCLI", "COMPOSANT_IDENT": "", "TYPE": "0",
+                "ADRESSE": address.strip(), "CP": postal_code.strip(), "VILLE": city.strip().upper(),
+                "PAYS": country.strip().upper(), "TEMOIN": "1", "SIRET": (siret or "").strip(), **extra,
+            }
+
+            def execute():
+                steps: list[str] = []
+                client.write("SetClient", {"value": record_xml("GCPCLI", cli_record)}, invalidate=("GCPCLI",))
+                created = client.find_one("GCPCLI", "CODE", code_clean)
+                if not created:
+                    return {"erreur": "Oxygène n'a pas retrouvé le client après SetClient : vérifier dans Oxygène."}
+                steps.append(f"fiche client créée (IDENT {created['IDENT']})")
+                result: dict[str, Any] = {"cree": True, "client": code_clean, "ident": created["IDENT"], "etapes": steps}
+                try:
+                    response = client.write("SetAdresse", {"value": record_xml("GCPADR", {**adr_record, "COMPOSANT_IDENT": created["IDENT"]})})
+                    addresses = client.get_table("GCPADR", f"COMPOSANT_IDENT={filter_literal(created['IDENT'])}")
+                    addr_ident = (addresses[-1].get("IDENT") if addresses else None) or next(iter(find_values(xml_to_records(response), "IDENT")), None)
+                    if not addr_ident:
+                        raise ValueError("adresse non retrouvée après SetAdresse")
+                    steps.append(f"adresse créée (IDENT {addr_ident})")
+                    client.write("SetClient", {"value": record_xml("GCPCLI", {**created, "GCPADRF_IDENT": addr_ident, "GCPADRL_IDENT": addr_ident})},
+                                 invalidate=("GCPCLI",))
+                    steps.append("adresse rattachée à la fiche (facturation et livraison)")
+                except Exception as exc:
+                    result["attention"] = (f"Fiche créée, mais l'adresse n'a pas pu être enregistrée ou rattachée ({exc}). "
+                                           "La compléter dans Oxygène avant de faire un devis pour ce client.")
+                return result
+
+            return store_action({
+                "action": "Créer une fiche client",
+                "client": {"code": code_clean, "nom": name.strip(), "siret": siret or None,
+                           "famille": f"{family.get('CODE')} - {family.get('DESIG')}",
+                           "mode_de_reglement": mode.get("DESIG") or mode.get("IDENT")},
+                "adresse": {k: v for k, v in adr_record.items() if k in {"ADRESSE", "CP", "VILLE", "PAYS", *extra}},
+            }, execute)
+        return run(action)
+
+    @mcp.tool()
+    def confirm_oxygen_action(action_id: str, confirm: bool = False) -> Any:
+        """Exécute dans Oxygène une action préparée par un outil prepare_… (fiche client, refus, validation,
+        transformation). confirm doit valoir True, et seulement après accord explicite de l'utilisateur."""
+        stored = actions.get(action_id)
+        if not stored or stored.expires_at < time.time():
+            return {"erreur": "Action introuvable ou expirée : relance l'outil prepare_… correspondant."}
+        if not confirm:
+            return {"erreur": "Action non confirmée. Passe confirm=True après accord de l'utilisateur."}
+        if not config.write_enabled:
+            return {"erreur": "Les écritures dans Oxygène sont désactivées (OXYGEN_MCP_WRITE_ENABLED=true dans le .env)."}
+        actions.pop(action_id, None)  # une action ne s'exécute qu'une fois
+        return run(stored.execute)
 
     return mcp
 
