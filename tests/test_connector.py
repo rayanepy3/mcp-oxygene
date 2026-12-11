@@ -405,3 +405,27 @@ def test_refusal_reported_as_failed_when_oxygen_does_nothing():
     action = call(server, "prepare_quote_refusal", numero="DE26000400", motif_code="PRIX")
     done = call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
     assert done["refuse"] is False and done["reponse_oxygene"]["WEBS_REFU"][0]["RESULTAT"][0]["MSG"] == "rien fait"
+
+
+def test_client_update_starts_from_live_record():
+    fake = FakeOxygen()
+    fake.live_clients = True
+    server = _server(fake)
+    real_handler = fake.handler
+
+    def stale(request):
+        body = request.content.decode()
+        if "<table>GCPCLI</table>" in body and fake.logged_in:
+            from tests.fake_oxygen import _result, _xml_row
+            fake.calls.append("GetTable")
+            old = {**fake.tables["GCPCLI"][0], "SIRET": "ANCIEN"}
+            return httpx.Response(200, text=_result("GetTable", "<NewDataSet>" + _xml_row("GCPCLI", old) + "</NewDataSet>"))
+        return real_handler(request)
+
+    fake.tables["GCPCLI"][0]["SIRET"] = "RECENT"
+    fake.handler = stale
+    server = _server(fake)
+    action = call(server, "prepare_client_update", code="MAIRIEX", client_fields={"DESIG": "Nouveau nom"})
+    call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
+    sent = [v for op, v in fake.writes if op == "SetClient"][0]
+    assert "<SIRET>RECENT</SIRET>" in sent and "ANCIEN" not in sent

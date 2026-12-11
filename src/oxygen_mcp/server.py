@@ -992,11 +992,16 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
             row = client.find_one("GCPCLI", "CODE", code)
             if not row:
                 return {"erreur": f"Aucun client Oxygène avec le code {code}."}
+            # Base de l'écriture = état réel (GetClient) : GetTable peut être périmé et écraserait un
+            # changement récent en renvoyant toute la fiche.
+            row = {**row, **live_client(row["IDENT"])}
             cli_changes = checked_changes(client_fields, row, "fiche client")
             address = None
             adr_changes: dict[str, str] = {}
             if address_fields:
                 address = client.find_one("GCPADR", "IDENT", row.get("GCPADRF_IDENT", ""))
+                if address:
+                    address = {**address, **live_address(address["IDENT"])}
                 if not address:
                     return {"erreur": "Adresse principale du client introuvable : impossible de la modifier."}
                 adr_changes = checked_changes(address_fields, address, "adresse")
