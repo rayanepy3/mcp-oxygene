@@ -740,8 +740,11 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
           numeros    chaque ligne reçoit un NUMERO « IDENT_DEVIS|00001… »
           sans_depot lignes articles sans GCPDEPOT_IDENT
           idents     les lignes existantes gardent leur IDENT (par position et par type article / texte)
+          champs_complets   lignes articles avec IDENT / NUMERO vides, QTE_TRF et PRIX (comme les lignes texte)
+          settest_complets  même chose avec SetDevisTest (simulation, rien n'est écrit)
         """
-        variants = {"base", "ctrl1", "settest", "numeros", "sans_depot", "idents"}
+        variants = {"base", "ctrl1", "settest", "numeros", "sans_depot", "idents", "champs_complets",
+                    "settest_complets"}
         if variant not in variants:
             return {"erreur": f"variant doit être l'une de : {', '.join(sorted(variants))}."}
         if not confirm:
@@ -763,7 +766,7 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
             )
             preview.quote_date = _day(header.get("DATE_CREATION")) or preview.quote_date
             preview.valid_until = _day(header.get("DATE_FIN_VALIDITE")) or preview.valid_until
-            xml = build_quote_xml(preview, header)
+            xml = build_quote_xml(preview, header, full_lines=variant in {"champs_complets", "settest_complets"})
             blocks = re.findall(r"<GCPLDEV>[\s\S]*?</GCPLDEV>", xml)
             if variant == "numeros":
                 for i, block in enumerate(blocks, start=1):
@@ -783,7 +786,7 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                     new_block = new_block.replace("<GCPLDEV>", f"<GCPLDEV><IDENT>{old['IDENT']}</IDENT>", 1)
                     xml = xml.replace(block, new_block, 1)
             saved = backup("devis-diagnostic", f"{numero}-{variant}", original)
-            operation = "SetDevisTest" if variant == "settest" else "SetDevis"
+            operation = "SetDevisTest" if variant in {"settest", "settest_complets"} else "SetDevis"
             response = client.write(operation, {"value": xml, "ctrl": 1 if variant == "ctrl1" else 0},
                                     invalidate=("GCPEDEV",), raise_on_refusal=False)
             after, new_lines = parse_piece(client.get_piece(row["IDENT"]))
@@ -791,7 +794,13 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 "variant": variant,
                 "operation": operation,
                 "sauvegarde_avant": saved,
-                "reponse_oxygene": response[:4000],
+                "reponse_oxygene": response[:1500],
+                "lignes_dans_la_reponse": [
+                    {"ident": m.group(1) or None, "code": m.group(2) or None}
+                    for m in re.finditer(
+                        r"<GCPLDEV>(?:(?!</GCPLDEV>)[\s\S])*?(?:<IDENT>([^<]*)</IDENT>)?(?:(?!</GCPLDEV>)[\s\S])*?"
+                        r"(?:<GCPARTIC_CODE>([^<]*)</GCPARTIC_CODE>)?(?:(?!</GCPLDEV>)[\s\S])*?</GCPLDEV>", response)
+                ],
                 "apres": {
                     "total_ht": _num(after.get("HT")),
                     "lignes": [

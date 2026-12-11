@@ -380,3 +380,22 @@ def test_diagnose_quote_update_only_on_test_quotes():
     result = call(server, "diagnose_quote_update", numero="DE26000400", lines=lines, variant="numeros", confirm=True)
     assert result["operation"] == "SetDevis" and "<NUMERO>D1|00001</NUMERO>" in fake.set_devis_payloads[0]
     assert "erreur" in call(server, "diagnose_quote_update", numero="DE26000400", lines=lines, variant="x", confirm=True)
+
+
+def test_diagnose_full_lines_variant():
+    fake = FakeOxygen()
+    fake.tables["GCPEDEV"][0]["DESIG"] = "TEST CLAUDE - essai"
+    server = _server(fake)
+    lines = [{"article_code": "INST-H", "quantity": 2, "designation": "Pose"}]
+    call(server, "diagnose_quote_update", numero="DE26000400", lines=lines, variant="champs_complets", confirm=True)
+    xml = fake.set_devis_payloads[0]
+    assert "<GCPLDEV><IDENT></IDENT><NUMERO></NUMERO><GCPARTIC_IDENT>P2</GCPARTIC_IDENT>" in xml
+    assert "<QTE_TRF>2.00</QTE_TRF>" in xml and "<PRIX>65.00</PRIX>" in xml
+
+
+def test_creation_xml_unchanged_by_default():
+    fake = FakeOxygen()
+    server = _server(fake)
+    preview = call(server, "preview_quote", client_code="MAIRIEX", title="x", lines=[{"article_code": "INST-H", "quantity": 1, "designation": "Pose"}])
+    call(server, "create_quote", preview_id=preview["preview_id"], confirm=True)
+    assert "<GCPLDEV><GCPARTIC_IDENT>" in fake.set_devis_payloads[0] and "<PRIX>" not in fake.set_devis_payloads[0]
