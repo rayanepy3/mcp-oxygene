@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import secrets
 import time
@@ -677,6 +678,12 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
         confirm doit valoir True, et seulement après accord explicite de l'utilisateur sur l'avant / après.
         Une sauvegarde du devis d'origine est enregistrée sur le poste avant l'écriture.
         """
+        if os.getenv("OXYGEN_MCP_EXPERIMENTAL_QUOTE_UPDATE", "").strip().lower() not in {"1", "true", "oui"}:
+            return {"erreur": (
+                "Modification d'un devis existant suspendue : lors du premier essai réel (devis de test 26000455), "
+                "Oxygène a supprimé les lignes articles au lieu de les remplacer. Pour corriger un devis, créer "
+                "une nouvelle version avec preview_quote / create_quote, puis refuser l'ancienne (prepare_quote_refusal)."
+            )}
         stored = previews.get(preview_id)
         if not stored or stored.expires_at < time.time() or not stored.update_of:
             return {"erreur": "Aperçu de modification introuvable ou expiré : relance preview_quote_update."}

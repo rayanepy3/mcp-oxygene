@@ -275,7 +275,15 @@ def test_template_keeps_chapters_and_free_items(monkeypatch):
     assert second["chapter"] == "ABONNEMENT MENSUEL"
 
 
-def test_quote_update_keeps_number_backs_up_and_checks(tmp_path):
+def test_quote_update_suspended_by_default():
+    server = _server(FakeOxygen())
+    template = call(server, "quote_as_template", numero="DE26000400")
+    preview = call(server, "preview_quote_update", numero="DE26000400", lines=template["lines"])
+    assert "suspendue" in call(server, "apply_quote_update", preview_id=preview["preview_id"], confirm=True)["erreur"]
+
+
+def test_quote_update_keeps_number_backs_up_and_checks(tmp_path, monkeypatch):
+    monkeypatch.setenv("OXYGEN_MCP_EXPERIMENTAL_QUOTE_UPDATE", "true")
     fake = FakeOxygen()
     server = _server_with_dirs(fake, tmp_path)
     template = call(server, "quote_as_template", numero="DE26000400")
