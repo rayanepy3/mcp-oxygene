@@ -54,7 +54,7 @@ PDF_POLL_SECONDS = 1.5
 READ_ONLY_EXTRA = {"ListeEtats", "SessionActive"}
 
 # Seules écritures que le connecteur sait faire (toujours après aperçu et confirmation de l'utilisateur).
-WRITE_OPERATIONS = {"SetDevis", "SetDevisTest", "SetClient", "SetAdresse", "ValideDocument", "RefuseDevis",
+WRITE_OPERATIONS = {"SetDevis", "SetDevisTest", "SetClient", "SetAdresse", "SetContactClient", "ValideDocument", "RefuseDevis",
                     "TransformerDocument"}
 
 

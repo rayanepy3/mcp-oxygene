@@ -26,7 +26,7 @@ WSDL = f"""<?xml version="1.0"?>
 <wsdl:operation name="GetArticleTexte"/><wsdl:operation name="SetDevis"/>
 <wsdl:operation name="GetClient"/><wsdl:operation name="GetAdresse"/><wsdl:operation name="SetTable"/><wsdl:operation name="ListeEtats"/>
 <wsdl:operation name="ImprimerPdfBegin"/><wsdl:operation name="ImprimerPdfEnd"/>
-<wsdl:operation name="SetClient"/><wsdl:operation name="SetAdresse"/><wsdl:operation name="RefuseDevis"/>
+<wsdl:operation name="SetClient"/><wsdl:operation name="SetAdresse"/><wsdl:operation name="SetContactClient"/><wsdl:operation name="RefuseDevis"/>
 <wsdl:operation name="ValideDocument"/><wsdl:operation name="TransformerDocument"/>
 </wsdl:portType></wsdl:definitions>"""
 
@@ -122,14 +122,14 @@ class FakeOxygen:
         if op == "SetDevis":
             self.set_devis_payloads.append(param("value"))
             return httpx.Response(200, text=_result(op, "<NewDataSet><GCPEDEV><IDENT>D99</IDENT><NUMERO_DOC>DE26000500</NUMERO_DOC></GCPEDEV></NewDataSet>"))
-        if op in {"SetClient", "SetAdresse"}:
+        if op in {"SetClient", "SetAdresse", "SetContactClient"}:
             value = param("value")
             self.writes.append((op, value))
-            table = "GCPCLI" if op == "SetClient" else "GCPADR"
+            table = {"SetClient": "GCPCLI", "SetAdresse": "GCPADR", "SetContactClient": "GCPCONTA"}[op]
             record = dict(re.findall(r"<(\w+)>([^<]*)</\1>", value))
             if "<VILLE>REFUSE</VILLE>" in value:
                 return httpx.Response(200, text=_result(op, "<NewDataSet><WEBS_ADR><RESULTAT><LIB>NOK</LIB><MSG>Ville refusée</MSG></RESULTAT></WEBS_ADR></NewDataSet>"))
-            rows = self.tables[table]
+            rows = self.tables.setdefault(table, [])
             existing = next((r for r in rows if record.get("IDENT") and r.get("IDENT") == record["IDENT"]), None)
             if existing:
                 existing.update(record)

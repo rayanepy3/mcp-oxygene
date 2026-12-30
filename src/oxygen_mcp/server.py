@@ -46,6 +46,8 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 PREVIEW_TTL_SECONDS = 60 * 60
+# Constaté : GetTable peut ne montrer un nouveau client que plusieurs secondes après SetClient.
+READBACK_DELAYS_SECONDS = (1, 2, 3, 5, 5, 10)
 
 INSTRUCTIONS = """\
 Connecteur vers l'ERP Oxygène de Memsoft (clients, articles, devis).
@@ -625,6 +627,40 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
         rows = data.get("WEBS_CLI") if isinstance(data, dict) else None
         return rows[0] if rows and isinstance(rows[0], dict) else {}
 
+    def created_client(code: str, response: str) -> Row | None:
+        """Retrouve le client qui vient d'être créé, en laissant à Oxygène le temps de l'afficher."""
+        for delay in (0, *READBACK_DELAYS_SECONDS):
+            if delay:
+                time.sleep(delay)
+            for ident in find_values(xml_to_records(response), "IDENT"):
+                row = live_client(ident)
+                if (row.get("CODE") or "").strip().upper() == code:
+                    return row
+            row = client.find_one("GCPCLI", "CODE", code)
+            if row:
+                return {**row, **live_client(row["IDENT"])}
+        return None
+
+    def create_address(client_ident: str, record: dict[str, str]) -> str:
+        """Crée une adresse du client et renvoie son IDENT, sans confondre avec une adresse déjà présente."""
+        def idents() -> list[str]:
+            # Attention : d'autres adresses (banque GCPBANQ…) peuvent avoir le même COMPOSANT_IDENT.
+            return [a["IDENT"] for a in client.get_table("GCPADR", f"COMPOSANT_IDENT={filter_literal(client_ident)}")
+                    if (a.get("COMPOSANT") or "").strip() == "GCPCLI" and a.get("IDENT")]
+
+        before = set(idents())
+        response = client.write("SetAdresse", {"value": record_xml("GCPADR", {**record, "COMPOSANT_IDENT": client_ident})})
+        ident = next(iter(find_values(xml_to_records(response), "IDENT")), None)
+        for delay in (0, *READBACK_DELAYS_SECONDS):
+            if ident:
+                return ident
+            if delay:
+                time.sleep(delay)
+            ident = next((i for i in idents() if i not in before), None)
+        if not ident:
+            raise ValueError("adresse envoyée mais pas encore visible : attendre avant de la recréer")
+        return ident
+
     def live_address(ident: str) -> Row:
         try:
             data = client.read_operation("GetAdresse", {"IDENT": ident})
@@ -1047,8 +1083,17 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
         siret: str | None = None,
         payment_mode_ident: str | None = None,
         extra_address_fields: dict[str, str] | None = None,
+        vat_number: str | None = None,
+        delivery_address_fields: dict[str, str] | None = None,
+        contact: dict[str, str] | None = None,
     ) -> Any:
         """Prépare la création d'une fiche client (prospect) dans Oxygène, sans rien écrire.
+
+        Si le client existe déjà avec le même SIRET mais sans adresse (création interrompue), prépare
+        seulement l'ajout de l'adresse. vat_number : numéro de TVA intracommunautaire (champ CEE).
+        extra_address_fields connus : NOM, ADRESSE2, REGION, TEL, MOBILE, FAX, EMAIL, SITEWEB.
+        delivery_address_fields : adresse de livraison si elle est différente (NOM, ADRESSE, ADRESSE2, CP, VILLE,
+        REGION, TEL, EMAIL...). contact : interlocuteur (NOM obligatoire, PRENOM, FONCTION).
 
         family_code : famille client (table GCPFCLT : ADM, SOCIETE, PART, ECOLE, ASSO, PARTENAI, SANTE…).
         payment_mode_ident : régime fiscal / TVA (table GCPREGM : 1 ASSUJ assujetti, 2 UE, 3 HORS_UE, 4 EXO) ;
@@ -1059,8 +1104,14 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
             code_clean = code.strip().upper()
             if not re.fullmatch(r"[A-Z0-9_.-]{2,20}", code_clean):
                 return {"erreur": "Code client invalide : 2 à 20 caractères, lettres, chiffres, _ . -"}
-            if client.find_one("GCPCLI", "CODE", code_clean):
-                return {"erreur": f"Le code client {code_clean} existe déjà dans Oxygène."}
+            siret_clean = re.sub(r"\s", "", siret or "")
+            vat_clean = re.sub(r"\s", "", vat_number or "").upper()
+            existing = client.find_one("GCPCLI", "CODE", code_clean)
+            if existing:
+                existing = {**existing, **live_client(existing["IDENT"])}
+                same = siret_clean and siret_clean == (existing.get("SIRET") or "").strip()
+                if not same or (existing.get("GCPADRF_IDENT") or "").strip():
+                    return {"erreur": f"Le code client {code_clean} existe déjà dans Oxygène."}
             families = client.get_table("GCPFCLT")
             family = next((f for f in families if (f.get("CODE") or "").strip().upper() == family_code.strip().upper()), None)
             if not family:
@@ -1082,35 +1133,61 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                         "regimes": [{"ident": m.get("IDENT"), "libelle": m.get("DESIG")} for m in modes]}
             extra = checked_changes(extra_address_fields, {}, "adresse")
             cli_record = {
-                "IDENT": "", "CODE": code_clean, "DESIG": name.strip(), "SIRET": (siret or "").strip(),
+                "IDENT": "", "CODE": code_clean, "DESIG": name.strip(), "SIRET": siret_clean,
                 "GCPFCLT_IDENT": family["IDENT"], "GCPREGM_IDENT": mode["IDENT"], "MONNAIE_CAPITAL_IDENT": "EUR",
             }
+            if vat_clean:
+                cli_record["CEE"] = vat_clean
             adr_record = {
                 "IDENT": "", "COMPOSANT": "GCPCLI", "COMPOSANT_IDENT": "", "TYPE": "0",
                 "ADRESSE": address.strip(), "CP": postal_code.strip(), "VILLE": city.strip().upper(),
-                "PAYS": country.strip().upper(), "TEMOIN": "1", "SIRET": (siret or "").strip(), **extra,
+                "PAYS": country.strip().upper(), "TEMOIN": "1", "SIRET": siret_clean, **extra,
             }
+
+            delivery_record: dict[str, str] | None = None
+            if delivery_address_fields:
+                delivery = checked_changes(delivery_address_fields, {}, "adresse de livraison")
+                if not delivery.get("ADRESSE") or not delivery.get("CP") or not delivery.get("VILLE"):
+                    return {"erreur": "Adresse de livraison incomplète : ADRESSE, CP et VILLE sont obligatoires."}
+                delivery_record = {"IDENT": "", "COMPOSANT": "GCPCLI", "COMPOSANT_IDENT": "", "TYPE": "0",
+                                   "PAYS": country.strip().upper(), "TEMOIN": "0", **delivery}
+            contact_record: dict[str, str] | None = None
+            if contact:
+                person = checked_changes(contact, {}, "fiche contact")
+                if not person.get("NOM"):
+                    return {"erreur": "Contact incomplet : NOM est obligatoire."}
+                contact_record = {"IDENT": "", "TIERS_IDENT": "", **person}
 
             def execute():
                 steps: list[str] = []
-                client.write("SetClient", {"value": record_xml("GCPCLI", cli_record)}, invalidate=("GCPCLI",))
-                created = client.find_one("GCPCLI", "CODE", code_clean)
-                if not created:
-                    return {"erreur": "Oxygène n'a pas retrouvé le client après SetClient : vérifier dans Oxygène."}
-                steps.append(f"fiche client créée (IDENT {created['IDENT']})")
-                result: dict[str, Any] = {"cree": True, "client": code_clean, "ident": created["IDENT"], "etapes": steps}
+                current = client.find_one("GCPCLI", "CODE", code_clean)
+                if existing:
+                    created = {**existing, **live_client(existing["IDENT"])}
+                    if (created.get("GCPADRF_IDENT") or "").strip():
+                        return {"erreur": f"Le client {code_clean} a déjà une adresse : rien n'a été modifié."}
+                    steps.append(f"fiche client déjà présente (IDENT {created['IDENT']})")
+                elif current:
+                    return {"erreur": f"Le code client {code_clean} existe déjà dans Oxygène : rien n'a été créé."}
+                else:
+                    response = client.write("SetClient", {"value": record_xml("GCPCLI", cli_record)}, invalidate=("GCPCLI",))
+                    created = created_client(code_clean, response)
+                    if not created:
+                        return {"erreur": "Fiche envoyée, mais Oxygène ne l'affiche pas encore. Ne pas la recréer : attendre "
+                                          "une minute, puis relancer prepare_client_creation avec les mêmes informations "
+                                          "(le connecteur ajoutera seulement l'adresse manquante)."}
+                    steps.append(f"fiche client créée (IDENT {created['IDENT']})")
+                result: dict[str, Any] = {"cree": not existing, "client": code_clean, "ident": created["IDENT"], "etapes": steps}
                 try:
-                    response = client.write("SetAdresse", {"value": record_xml("GCPADR", {**adr_record, "COMPOSANT_IDENT": created["IDENT"]})})
-                    addr_ident = next(iter(find_values(xml_to_records(response), "IDENT")), None)
-                    if not addr_ident:
-                        # Attention : d'autres adresses (banque GCPBANQ…) peuvent avoir le même COMPOSANT_IDENT.
-                        addresses = [a for a in client.get_table("GCPADR", f"COMPOSANT_IDENT={filter_literal(created['IDENT'])}")
-                                     if (a.get("COMPOSANT") or "").strip() == "GCPCLI"]
-                        addr_ident = addresses[-1].get("IDENT") if addresses else None
-                    if not addr_ident:
-                        raise ValueError("adresse non retrouvée après SetAdresse")
+                    addr_ident = create_address(created["IDENT"], adr_record)
                     steps.append(f"adresse créée (IDENT {addr_ident})")
-                    client.write("SetClient", {"value": record_xml("GCPCLI", {**created, "GCPADRF_IDENT": addr_ident, "GCPADRL_IDENT": addr_ident})},
+                    delivery_ident = addr_ident
+                    if delivery_record:
+                        delivery_ident = create_address(created["IDENT"], delivery_record)
+                        steps.append(f"adresse de livraison créée (IDENT {delivery_ident})")
+                    linked_fields = {"GCPADRF_IDENT": addr_ident, "GCPADRL_IDENT": delivery_ident}
+                    if vat_clean:
+                        linked_fields["CEE"] = vat_clean
+                    client.write("SetClient", {"value": record_xml("GCPCLI", {**created, **linked_fields})},
                                  invalidate=("GCPCLI",))
                     linked = live_client(created["IDENT"])
                     if linked.get("GCPADRF_IDENT") == addr_ident:
@@ -1120,14 +1197,26 @@ def create_server(config: OxygenConfig | None = None, client: OxygenClient | Non
                 except Exception as exc:
                     result["attention"] = (f"Fiche créée, mais l'adresse n'a pas pu être enregistrée ou rattachée ({exc}). "
                                            "La compléter dans Oxygène avant de faire un devis pour ce client.")
+                    return result
+                if contact_record:
+                    try:
+                        client.write("SetContactClient", {"value": record_xml(
+                            "GCPCONTA", {**contact_record, "TIERS_IDENT": created["IDENT"]})})
+                        steps.append("contact envoyé")
+                    except Exception as exc:
+                        result["attention_contact"] = f"Fiche complète, mais contact non enregistré ({exc}) : l'ajouter dans Oxygène."
                 return result
 
             return store_action({
-                "action": "Créer une fiche client",
-                "client": {"code": code_clean, "nom": name.strip(), "siret": siret or None,
+                "action": "Ajouter l'adresse d'un client déjà créé" if existing else "Créer une fiche client",
+                "client": {"code": code_clean, "nom": (existing or {}).get("DESIG") or name.strip(), "siret": siret_clean or None,
+                           "tva_intracom": vat_clean or None,
                            "famille": f"{family.get('CODE')} - {family.get('DESIG')}",
                            "regime_fiscal": mode.get("DESIG") or mode.get("IDENT")},
                 "adresse": {k: v for k, v in adr_record.items() if k in {"ADRESSE", "CP", "VILLE", "PAYS", *extra}},
+                "adresse_livraison": ({k: v for k, v in delivery_record.items() if k not in {"IDENT", "COMPOSANT", "COMPOSANT_IDENT", "TYPE", "TEMOIN"}}
+                                      if delivery_record else "identique à la facturation"),
+                "contact": {k: v for k, v in contact_record.items() if k not in {"IDENT", "TIERS_IDENT"}} if contact_record else None,
             }, execute)
         return run(action)
 

@@ -429,3 +429,69 @@ def test_client_update_starts_from_live_record():
     call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
     sent = [v for op, v in fake.writes if op == "SetClient"][0]
     assert "<SIRET>RECENT</SIRET>" in sent and "ANCIEN" not in sent
+
+
+def _late_clients(fake, hidden_reads):
+    """Simule un Oxygène qui n'affiche le nouveau client qu'après plusieurs lectures (réponse sans IDENT)."""
+    from oxygen_mcp.client import OxygenClient
+    state = {"left": hidden_reads}
+    original = OxygenClient.get_table
+
+    def get_table(self, table, filter_expr="", database="GESCOM"):
+        rows = original(self, table, filter_expr, database)
+        if table == "GCPCLI" and "DUPONTX" in filter_expr and rows and state["left"] > 0:
+            state["left"] -= 1
+            return []
+        return rows
+    return get_table
+
+
+DUPONTX = dict(code="dupontx", name="DUPONT TEST", family_code="ADM", address="1 rue du Test", postal_code="00000",
+             city="Testville", siret="00000000000018", vat_number="FR00 000000000")
+
+
+def test_client_creation_waits_for_oxygen(tmp_path, monkeypatch):
+    import oxygen_mcp.server as srv
+    from oxygen_mcp.client import OxygenClient
+    monkeypatch.setattr(srv, "READBACK_DELAYS_SECONDS", (0.001,) * 4)
+    monkeypatch.setattr(srv, "find_values", lambda *a: [])  # réponse SetClient / SetAdresse sans IDENT
+    fake = FakeOxygen()
+    fake.live_clients = True
+    monkeypatch.setattr(OxygenClient, "get_table", _late_clients(fake, 3))
+    server = _server_with_dirs(fake, tmp_path)
+    action = call(server, "prepare_client_creation", **DUPONTX)
+    done = call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
+    assert done["cree"] and "attention" not in done
+    rows = [c for c in fake.tables["GCPCLI"] if c["CODE"] == "DUPONTX"]
+    assert len(rows) == 1 and rows[0]["CEE"] == "FR00000000000" and rows[0]["GCPADRF_IDENT"]
+
+
+def test_client_creation_resumes_without_duplicate(tmp_path):
+    fake = FakeOxygen()
+    fake.live_clients = True
+    fake.tables["GCPCLI"].append({"IDENT": "C9", "CODE": "DUPONTX", "DESIG": "DUPONT TEST", "SIRET": "00000000000018"})
+    server = _server_with_dirs(fake, tmp_path)
+    assert "existe déjà" in call(server, "prepare_client_creation", **{**DUPONTX, "siret": "1"})["erreur"]
+    action = call(server, "prepare_client_creation", **DUPONTX)
+    assert action["action"].startswith("Ajouter l'adresse")
+    done = call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
+    rows = [c for c in fake.tables["GCPCLI"] if c["CODE"] == "DUPONTX"]
+    assert len(rows) == 1 and rows[0]["GCPADRF_IDENT"] and "attention" not in done and done["cree"] is False
+    assert "existe déjà" in call(server, "prepare_client_creation", **DUPONTX)["erreur"]
+
+
+def test_client_creation_with_delivery_address_and_contact(tmp_path):
+    fake = FakeOxygen()
+    fake.live_clients = True
+    server = _server_with_dirs(fake, tmp_path)
+    assert "incomplète" in call(server, "prepare_client_creation", **DUPONTX, delivery_address_fields={"CP": "1"})["erreur"]
+    action = call(server, "prepare_client_creation", **DUPONTX,
+                  extra_address_fields={"REGION": "REGIONX", "TEL": "0102030405", "MOBILE": "06"},
+                  delivery_address_fields={"NOM": "DEPOT", "ADRESSE": "2 rue du Depot", "CP": "00001", "VILLE": "DEPOTVILLE"},
+                  contact={"NOM": "MARTIN", "PRENOM": "Jean"})
+    done = call(server, "confirm_oxygen_action", action_id=action["action_id"], confirm=True)
+    assert "attention" not in done and "attention_contact" not in done
+    row = next(c for c in fake.tables["GCPCLI"] if c["CODE"] == "DUPONTX")
+    adr = {a["IDENT"]: a for a in fake.tables["GCPADR"]}
+    assert adr[row["GCPADRF_IDENT"]]["REGION"] == "REGIONX" and adr[row["GCPADRL_IDENT"]]["VILLE"] == "DEPOTVILLE"
+    assert fake.tables["GCPCONTA"][0]["TIERS_IDENT"] == row["IDENT"]
